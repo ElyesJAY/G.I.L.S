@@ -7,12 +7,13 @@ A system that watches a USB camera, **detects drones** in the image in real time
 
 ## What this repository contains
 
-Branches `main` and `dev` hold the same code: **detection** and the **web interface**.
+**Detection**, the **web interface** and the **turret firmware** (ESP32).
 
 **Included**
 
 - `detection/` — camera, YOLO11, tracking, target messages
 - `web_ui/` — server and page (start, video, settings, turret panel)
+- `Gilles/` — turret ESP32 firmware (motors, auto tracking) and serial protocol
 - `scripts/` — ONNX export, C++ decoder, TensorRT engine, Jetson startup
 - `media/`, `reports/`, `research_notes/` — clips, write-ups and notes
 
@@ -20,10 +21,9 @@ Branches `main` and `dev` hold the same code: **detection** and the **web interf
 
 - **weights** (`*.pt`, `*.onnx`, `*.engine`): put them in `models/` on the machine, see [models/README.md](models/README.md)
 - annotated **image datasets** (`datasets/`)
-- **low-level motor control**: ESP32 firmware, serial protocol and keyboard (`Gilles/`)
 - secrets, keys and `.env` files
 
-The page can still show the turret panel. Without a `Gilles/` folder next to the project, the interface starts, but it does not drive the motors.
+The ESP32 plugs into the Jetson over USB; the interface finds it on its own and drives the motors from the turret panel.
 
 ---
 
@@ -332,22 +332,41 @@ Settings are remembered by the browser.
 ### The TURRET panel
 
 The web server opens the ESP32 serial port itself (`web_ui/turret_controller.py`). It looks in
-`/dev/ttyUSB*` / `/dev/ttyACM*` and retries every 2 s. The low-level firmware and the serial protocol
-live in `Gilles/`, which is **not** in this repository. If that folder is missing, the interface still runs
-and the turret stays off.
+`/dev/ttyUSB*` / `/dev/ttyACM*` and retries every 2 s. The serial protocol is in `Gilles/camera_to_esp32.py`,
+the firmware in `Gilles/src/main.cpp`.
+
+Opening a port is not enough: controls become available after a `P ... G1 <identifier>` report confirms
+that tracking is disabled (`D`). The identifier changes whenever the ESP32 boots; a change returns the
+interface to STOP. If confirmation takes more than 2 s, or position reports stop for 1 s after connection,
+the server requests a stop, closes the port and retries. **Update the firmware and server together**:
+older firmware without `G1` is not accepted for turret control.
+
+After 250 ms without a valid command, the firmware requests a stop, including USB tracking,
+with braking and holding torque. Target measurements alone do not keep movement authorized.
+At startup and after a link failure, STOP (`E0`) is required before resuming; the interface waits for
+confirmation and lets the user choose MANUAL or AUTO again. Losing the target while commands still arrive
+keeps prediction and return to rest (500 ms since the last detection).
 
 - **EMERGENCY STOP** (red button or `Esc`, in every mode).
 - **Modes**: `STOP` (at startup and after every reconnect), `MANUAL` (keyboard arrows or buttons,
   held down; released automatically if the page closes), `AUTO TRACK` (follows the detected target).
+  In auto track, the latest available target goes to the ESP32, which tracks it itself: target direction from the
+  turret's position when the frame was taken (latency compensated), Kalman filter, lead.
+  Target lost: it follows the prediction for a short while, then returns to rest.
 - **Compass** (top view): 0° = position at startup (or after `Zero here`), cone = camera field of view, dot = target.
 - **Angles** horizontal / vertical read from the ESP32, target angle relative to the camera axis, command sent.
-- **Invert H / V** if a motor spins the wrong way (applies to manual and auto track).
+- **Invert H / V** if a motor spins the wrong way in manual (auto track follows the direction set in the firmware).
 - **Above the video**: `LOCKED` (duration, ID if the tracker is on), `LOST` (for how long), `SEARCH`;
-  a line from the center to the target (the error the turret corrects) and, in auto track, the dead-zone rectangle.
+  a line from the center to the target (the error the turret corrects); in auto track, in amber, the target as the
+  ESP32 sees it (dot) and the direction it aims at, prediction included (dashed "visée" ring, and a line on the compass).
 
-Auto-track and speed settings: `web_ui/settings.py` (`AUTO_*`, `MANUAL_SPEEDS_US`).
+Manual speeds and motor travel: `web_ui/settings.py` (`MANUAL_SPEEDS_US`, `PAN_STEPS_PER_TURN`, `TILT_MAX_STEPS`).
+Auto-track settings: block 6 of `Gilles/src/main.cpp`.
 Options: `--turret-port /dev/ttyUSB0` (forced port), `--turret-port sim` (fake turret, default with `--demo`),
 `--turret-port off`. The user who starts the server must be in the `dialout` group.
+Without a turret, `Gilles/simulateur.sh` runs the real firmware on the computer behind a virtual serial port
+(it prints e.g. `/dev/pts/3`, to pass to `--turret-port`).
+The built-in `sim` mode tests the interface; it does not simulate the Kalman filter or return to rest.
 
 ### How it works
 
@@ -378,7 +397,7 @@ Browser ──GET /api/events──> live status stream (Server-Sent Events, ~10
 HACKATON/
 ├── README.md                      ← French version
 ├── README.en.md                   ← this file
-├── .gitignore                     weights, datasets, Gilles/ and secrets excluded
+├── .gitignore                     weights, datasets and secrets excluded
 │
 ├── models/
 │   └── README.md                  where to put the weights (the files are not versioned)
@@ -393,6 +412,13 @@ HACKATON/
 ├── media/                         demo videos
 ├── reports/                       write-ups
 ├── research_notes/                notes (detection, tracking, control law)
+│
+├── Gilles/                        THE TURRET: ESP32 firmware + serial protocol
+│   ├── src/main.cpp               firmware: motors, differential mixing, auto tracking (Kalman)
+│   ├── include/                   differential.h (mixing), tracking.h (tracking)
+│   ├── camera_to_esp32.py         serial protocol, used by web_ui/turret_controller.py
+│   ├── platformio.ini             build and upload (pio run -t upload)
+│   └── tester_hote.sh, simulateur.sh, test/host/   PC tests and simulator
 │
 ├── detection/                     THE BRAIN: video + AI + tracking (runs on the Jetson)
 │   ├── run_detection.py           ★ entry point: chains the steps below
@@ -419,7 +445,7 @@ HACKATON/
     ├── jpeg_stream_reader.py      receives the JPEG images from GStreamer
     ├── http_handlers.py           the server's "pages" (API, video, files)
     ├── demo_simulator.py          demo mode (fake camera)
-    ├── turret_controller.py       turret modes, auto track, emergency stop (needs Gilles/ to move motors)
+    ├── turret_controller.py       turret modes, auto track, emergency stop (ESP32 serial port)
     ├── tracking_status.py         track state: LOCKED / LOST / SEARCH
     └── static/                    the web page
         ├── index.html             page structure
@@ -487,6 +513,30 @@ bash scripts/build_tensorrt_engine.sh     # produces models/best_b1_fp16.engine
 ```
 
 The engine must be rebuilt if you change the model or update JetPack / TensorRT.
+
+### Step 4: upload the ESP32 firmware (once, then after every change to `Gilles/src/main.cpp`)
+
+ESP32 plugged in over USB, with PlatformIO 6 (VS Code extension or `pio`, not the `apt` package), web interface closed:
+
+```bash
+cd Gilles
+./tester_hote.sh                          # firmware tests on the computer, no ESP32 needed
+pio run -t upload                         # builds and uploads
+cd ..
+```
+
+Settings (steps per turn, speeds, tracking, camera) are in the "À MODIFIER" blocks at the top of
+`Gilles/src/main.cpp`. After changing block 1 or the camera, copy the values into `web_ui/settings.py`.
+
+Run the controller regression tests (partial writes, shutdown, reconnection, reboot and input validation)
+from the project root, using only the Python standard library:
+
+```bash
+python3 -B -m unittest discover -s web_ui/tests -v
+```
+
+Before receiving this version on another machine for the first time, back up any existing local `Gilles/`
+folder outside the repository: it used to be ignored by Git and could be overwritten during the update.
 
 ### Launch with the web interface (recommended)
 

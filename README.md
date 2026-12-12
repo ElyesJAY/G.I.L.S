@@ -7,12 +7,13 @@ Un système qui regarde une caméra USB, **détecte les drones** dans l'image en
 
 ## Contenu de ce dépôt
 
-Les branches `main` et `dev` contiennent le même code : la **détection** et l'**interface web**.
+La **détection**, l'**interface web** et le **firmware de la tourelle** (ESP32).
 
 **Inclus**
 
 - `detection/` — caméra, YOLO11, suivi, envoi de la cible
 - `web_ui/` — serveur et page (démarrage, vidéo, réglages, panneau tourelle)
+- `Gilles/` — firmware ESP32 de la tourelle (moteurs, suivi automatique) et protocole série
 - `scripts/` — export ONNX, décodeur C++, moteur TensorRT, démarrage Jetson
 - `media/`, `reports/`, `research_notes/` — vidéos, comptes rendus et notes
 
@@ -20,10 +21,9 @@ Les branches `main` et `dev` contiennent le même code : la **détection** et l'
 
 - les **poids** (`*.pt`, `*.onnx`, `*.engine`) : à poser dans `models/` sur la machine, voir [models/README.md](models/README.md)
 - les **jeux d'images** annotées (`datasets/`)
-- le **pilotage bas niveau des moteurs** : firmware ESP32, protocole série et clavier (`Gilles/`)
 - secrets, clés et fichiers `.env`
 
-L'interface peut encore afficher le panneau tourelle. Sans le dossier `Gilles/` à côté du projet, elle démarre, mais elle n'envoie rien aux moteurs.
+L'ESP32 se branche en USB sur la Jetson ; l'interface le trouve seule et pilote les moteurs depuis le panneau tourelle.
 
 ---
 
@@ -332,21 +332,41 @@ Les réglages sont mémorisés par le navigateur.
 ### Le panneau TOURELLE
 
 Le serveur web ouvre lui-même le port série de l'ESP32 (`web_ui/turret_controller.py`, il le cherche dans
-`/dev/ttyUSB*` / `/dev/ttyACM*` et réessaie toutes les 2 s). **Plus besoin de lancer `Gilles/camera_to_esp32.py`**
-(et il ne peut plus ouvrir le port : il est réservé). La cible arrive à la tourelle sans relais UDP.
+`/dev/ttyUSB*` / `/dev/ttyACM*` et réessaie toutes les 2 s). Le protocole est dans `Gilles/camera_to_esp32.py`,
+le firmware dans `Gilles/src/main.cpp`. La cible arrive à la tourelle sans relais UDP.
+
+Un port ouvert ne suffit pas : le panneau devient disponible après une ligne `P ... G1 <identifiant>`
+confirmant le suivi coupé (`D`). L'identifiant change à chaque démarrage de l'ESP32 ; un changement
+ramène l'interface en ARRÊT. Sans confirmation sous 2 s, ou sans positions pendant 1 s une fois connecté,
+le serveur demande l'arrêt, ferme le port et réessaie. **Mettre à jour le firmware et le serveur ensemble** :
+un ancien firmware sans `G1` n'est pas accepté pour piloter la tourelle.
+
+Sans commande valide pendant 250 ms, le firmware demande l'arrêt, y compris en suivi USB,
+avec freinage et maintien du couple. Les mesures de cible seules ne maintiennent pas cette autorisation.
+Au démarrage et après une coupure, un ordre ARRÊT (`E0`) est requis avant de reprendre ; l'interface
+attend sa confirmation et laisse l'utilisateur choisir MANUEL ou AUTO. Une perte de cible avec la liaison
+toujours active conserve la prédiction, puis le retour au repos (500 ms depuis la dernière détection).
 
 - **ARRÊT D'URGENCE** (bouton rouge ou touche `Échap`, dans tous les modes).
 - **Modes** : `ARRÊT` (au démarrage et après chaque reconnexion), `MANUEL` (flèches du clavier ou boutons,
   à maintenir ; relâchés automatiquement si la page se ferme), `SUIVI AUTO` (suit la cible détectée).
+  En suivi auto, la dernière cible disponible part vers l'ESP32, qui fait le suivi lui-même : direction de la cible
+  avec la position de la tourelle au moment de la prise de vue (latence compensée), filtre de Kalman, anticipation.
+  Cible perdue : il continue sur la prédiction un court instant, puis revient au repos.
 - **Boussole** (vue de dessus) : 0° = position au démarrage (ou après `Zéro ici`), cône = champ de la caméra, point = cible.
 - **Angles** horizontal / vertical lus sur l'ESP32, angle de la cible par rapport à l'axe de la caméra, commande envoyée.
-- **Inverser H / V** si un moteur tourne à l'envers (s'applique au manuel et au suivi auto).
+- **Inverser H / V** si un moteur tourne à l'envers en manuel (le suivi auto suit le sens réglé dans le firmware).
 - **Au-dessus de la vidéo** : `VERROUILLÉ` (durée, ID si tracker), `PERDU` (depuis combien de temps), `RECHERCHE` ;
-  ligne entre le centre et la cible (l'erreur que la tourelle corrige) et, en suivi auto, le rectangle de la zone morte.
+  ligne entre le centre et la cible (l'erreur que la tourelle corrige) ; en suivi auto, en ambre, la cible telle que
+  l'ESP32 la voit (point) et la direction qu'il vise, prédiction comprise (anneau pointillé « visée », et trait sur la boussole).
 
-Réglages du suivi auto et des vitesses : `web_ui/settings.py` (`AUTO_*`, `MANUAL_SPEEDS_US`).
+Vitesses du mode manuel et course des moteurs : `web_ui/settings.py` (`MANUAL_SPEEDS_US`, `PAN_STEPS_PER_TURN`,
+`TILT_MAX_STEPS`). Réglages du suivi auto : bloc 6 de `Gilles/src/main.cpp`.
 Options : `--turret-port /dev/ttyUSB0` (port imposé), `--turret-port sim` (fausse tourelle, défaut avec `--demo`),
 `--turret-port off`. L'utilisateur qui lance le serveur doit être dans le groupe `dialout`.
+Sans tourelle, `Gilles/simulateur.sh` fait tourner le vrai firmware sur l'ordinateur derrière un port série virtuel
+(il affiche par exemple `/dev/pts/3`, à passer à `--turret-port`).
+Le mode `sim` intégré sert à tester l'interface : il ne simule ni le Kalman ni le retour au repos.
 
 ### Comment ça marche
 
@@ -377,7 +397,7 @@ Navigateur ──GET /api/events──> flux d'état en direct (Server-Sent Even
 HACKATON/
 ├── README.md                      ← ce fichier (version française)
 ├── README.en.md                   ← version anglaise
-├── .gitignore                     poids, datasets, Gilles/ et secrets exclus
+├── .gitignore                     poids, datasets et secrets exclus
 │
 ├── models/
 │   └── README.md                  où poser les poids (les fichiers ne sont pas versionnés)
@@ -392,6 +412,13 @@ HACKATON/
 ├── media/                         vidéos de démonstration
 ├── reports/                       comptes rendus
 ├── research_notes/                notes (détection, suivi, loi de commande)
+│
+├── Gilles/                        LA TOURELLE : firmware ESP32 + protocole série
+│   ├── src/main.cpp               firmware : moteurs, mixage différentiel, suivi auto (Kalman)
+│   ├── include/                   differential.h (mixage), tracking.h (suivi)
+│   ├── camera_to_esp32.py         protocole série, utilisé par web_ui/turret_controller.py
+│   ├── platformio.ini             compilation et téléversement (pio run -t upload)
+│   └── tester_hote.sh, simulateur.sh, test/host/   tests sur PC et simulateur
 │
 ├── detection/                     LE CERVEAU : vidéo + IA + suivi (tourne sur la Jetson)
 │   ├── run_detection.py           ★ point d'entrée : enchaîne les étapes ci-dessous
@@ -486,6 +513,30 @@ bash scripts/build_tensorrt_engine.sh     # produit models/best_b1_fp16.engine
 ```
 
 Le moteur est à reconstruire si on change de modèle ou si on met à jour JetPack / TensorRT.
+
+### Étape 4 : téléverser le firmware de l'ESP32 (une fois, puis à chaque modification de `Gilles/src/main.cpp`)
+
+ESP32 branché en USB, avec PlatformIO 6 (extension VS Code ou `pio`, pas le paquet `apt`), interface web fermée :
+
+```bash
+cd Gilles
+./tester_hote.sh                          # tests du firmware sur l'ordinateur, sans ESP32
+pio run -t upload                         # compile et téléverse
+cd ..
+```
+
+Les réglages (pas par tour, vitesses, suivi, caméra) sont dans les blocs « À MODIFIER » en tête de
+`Gilles/src/main.cpp`. Après un changement du bloc 1 ou de la caméra, reporter les valeurs dans `web_ui/settings.py`.
+
+Les régressions du contrôleur (écritures partielles, arrêt, reconnexion, redémarrage, validation des entrées)
+se testent depuis la racine, avec la bibliothèque standard :
+
+```bash
+python3 -B -m unittest discover -s web_ui/tests -v
+```
+
+Avant la première récupération de cette version sur une autre machine, sauvegarder hors du dépôt son éventuel
+dossier `Gilles/` local : il était auparavant ignoré par Git et pourrait être écrasé lors de la mise à jour.
 
 ### Lancer avec l'interface web (recommandé)
 

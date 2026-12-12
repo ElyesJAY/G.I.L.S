@@ -19,7 +19,25 @@ function prepareCanvas(canvas) {
   return { g, width, height };
 }
 
-/** Réticule au centre de la vidéo + ligne vers la cible (si détectée) + zone morte du suivi auto. */
+/**
+ * Où une direction (yaw, pitch en degrés, repère de la tourelle) apparaît dans l'image, en ex / ey
+ * (-1..+1 par rapport au centre, comme la cible de l'IA), quand la caméra vise (cameraYaw, cameraPitch).
+ * Caméra sténopé de champ horizontal hfovDeg ; null si la direction est derrière la caméra.
+ */
+function imageOffsetOf(yaw, pitch, cameraYaw, cameraPitch, hfovDeg, aspect) {
+  const rad = (degrees) => (degrees * Math.PI) / 180;
+  const unit = (y, p) => [Math.cos(rad(p)) * Math.cos(rad(y)), Math.sin(rad(p)), Math.cos(rad(p)) * Math.sin(rad(y))];
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const d = unit(yaw, pitch), forward = unit(cameraYaw, cameraPitch);
+  const right = [-Math.sin(rad(cameraYaw)), 0, Math.cos(rad(cameraYaw))];
+  const up = unit(cameraYaw, cameraPitch + 90);
+  const depth = dot(d, forward);
+  if (depth <= 0.05) return null;
+  const tanHalfH = Math.tan(rad(hfovDeg / 2));
+  return { ex: dot(d, right) / depth / tanHalfH, ey: (-dot(d, up) / depth / tanHalfH) * aspect };
+}
+
+/** Réticule au centre de la vidéo + ligne vers la cible (si détectée) + marqueurs du suivi de l'ESP32. */
 export function drawReticleOverlay(target) {
   const { g, width, height } = prepareCanvas(el.overlay);
   if (!el.reticle.checked || !state.feedActive || !state.frameWidth) return;
@@ -39,16 +57,6 @@ export function drawReticleOverlay(target) {
   g.stroke();
   g.beginPath(); g.arc(centerX, centerY, 3, 0, Math.PI * 2); g.stroke();
 
-  // Zone morte du suivi auto : tant que la cible est dedans, la tourelle ne bouge pas
-  const turret = state.turret;
-  if (turret?.connected && turret.mode === "auto") {
-    const halfW = (turret.auto_dead_zone * imageWidth) / 2, halfH = (turret.auto_dead_zone * imageHeight) / 2;
-    g.strokeStyle = "rgba(95,208,138,.45)";
-    g.setLineDash([3, 5]);
-    g.strokeRect(centerX - halfW, centerY - halfH, halfW * 2, halfH * 2);
-    g.setLineDash([]);
-  }
-
   if (target && state.run.state === "running") {
     // ex / ey sont entre -1 et +1 par rapport au centre de l'image : c'est l'erreur que la tourelle corrige
     const targetX = centerX + target.ex * (imageWidth / 2);
@@ -66,6 +74,43 @@ export function drawReticleOverlay(target) {
     g.fillStyle = color;
     g.textAlign = targetX > centerX ? "left" : "right";
     g.fillText(`ex ${sign(target.ex)}  ey ${sign(target.ey)}`, targetX + (targetX > centerX ? 10 : -10), targetY - 8);
+  }
+
+  drawEsp32Tracking(g, centerX, centerY, imageWidth, imageHeight, aspect);
+}
+
+/**
+ * Suivi auto de l'ESP32, en ambre (--warn) : point = la cible telle que l'ESP32 la voit (elle doit
+ * recouvrir la cible de l'IA ; un décalage dans le sens du mouvement trahit une latence mal réglée),
+ * anneau pointillé = la direction qu'il vise, prédiction comprise.
+ */
+function drawEsp32Tracking(g, centerX, centerY, imageWidth, imageHeight, aspect) {
+  const turret = state.turret;
+  const positions = turret?.connected && turret.mode === "auto" ? turret.positions : null;
+  if (!positions) return;
+  const toPixels = (direction) => {
+    const offset = direction && imageOffsetOf(direction.yaw_deg, direction.pitch_deg, positions.yaw_deg,
+                                              positions.pitch_deg, turret.camera_hfov_deg, aspect);
+    if (!offset || Math.abs(offset.ex) > 1 || Math.abs(offset.ey) > 1) return null;
+    return [centerX + offset.ex * (imageWidth / 2), centerY + offset.ey * (imageHeight / 2)];
+  };
+  const amber = cssColor("--warn");
+  const detection = toPixels(turret.detection);
+  if (detection) {
+    g.fillStyle = amber;
+    g.beginPath(); g.arc(detection[0], detection[1], 3.5, 0, Math.PI * 2); g.fill();
+  }
+  const aim = toPixels(turret.aim);
+  if (aim) {
+    g.strokeStyle = amber;
+    g.lineWidth = 1.5;
+    g.setLineDash([4, 3]);
+    g.beginPath(); g.arc(aim[0], aim[1], 11, 0, Math.PI * 2); g.stroke();
+    g.setLineDash([]);
+    g.font = `10px ${cssColor("--mono")}`;
+    g.fillStyle = amber;
+    g.textAlign = "left";
+    g.fillText("visée", aim[0] + 14, aim[1] + 14);
   }
 }
 
@@ -108,6 +153,16 @@ export function drawTurretCompass(target) {
   g.lineWidth = 1.5;
   const [hx, hy] = point(heading, radius);
   g.beginPath(); g.moveTo(cx, cy); g.lineTo(hx, hy); g.stroke();
+
+  // Suivi auto de l'ESP32 : direction visée, prédiction comprise (ambre, pointillés)
+  if (turret.mode === "auto" && turret.aim) {
+    const [ax, ay] = point(turret.aim.yaw_deg, radius);
+    g.strokeStyle = cssColor("--warn");
+    g.lineWidth = 1.5;
+    g.setLineDash([3, 3]);
+    g.beginPath(); g.moveTo(cx, cy); g.lineTo(ax, ay); g.stroke();
+    g.setLineDash([]);
+  }
 
   if (target) {
     const bearing = heading + targetAngles(target, state.telemetry, turret.camera_hfov_deg).h;

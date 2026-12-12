@@ -59,9 +59,12 @@ class WebRequestHandler(BaseHTTPRequestHandler):
         if length > MAX_REQUEST_BYTES:
             raise ApiError("Request body too large")
         try:
-            return json.loads(self.rfile.read(length))
+            request = json.loads(self.rfile.read(length))
         except ValueError:
             raise ApiError("Invalid JSON")
+        if not isinstance(request, dict):
+            raise ApiError("Expected a JSON object")
+        return request
 
     # ------------------------------------------------------------------ GET
     def do_GET(self):

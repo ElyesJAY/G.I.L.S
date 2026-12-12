@@ -20,15 +20,14 @@ TURRET_PORT_PATTERNS = [
     "/dev/ttyUSB*", "/dev/ttyACM*",  # Jetson / Linux
     "/dev/cu.usbserial*", "/dev/cu.SLAB_USBtoUART*", "/dev/cu.wchusbserial*",  # Mac
 ]
-# Course des moteurs : doit correspondre à Gilles/src/main.cpp
-PAN_STEPS_PER_TURN = 1680  # horizontal : 1680 pas = 360°
-TILT_MAX_STEPS = 165  # vertical : 0 = horizon, 165 pas = 90° (caméra à la verticale)
-# Champ de vision horizontal de la caméra, en degrés. Approximation : sert seulement à la boussole.
-CAMERA_HFOV_DEG = 65.0
-# Suivi automatique : réglages doux pour commencer (mêmes rôles que les options de camera_to_esp32.py)
-AUTO_DEAD_ZONE = 0.10  # --dead-zone : pas de mouvement si la cible est à moins de 10 % du centre
-AUTO_SLOW_US = 6000  # --slow-us : délai de pas quand la cible sort à peine de la zone morte
-AUTO_FAST_US = 1500  # --fast-us : délai de pas quand la cible est au bord de l'image (~70°/s)
+# Course des moteurs : doit correspondre au bloc 1 de Gilles/src/main.cpp (micro-pas 1/32)
+PAN_STEPS_PER_TURN = 12800  # horizontal : 12800 pas = 360° (PAN_TURN_CW_STEPS)
+TILT_MAX_STEPS = 1600  # vertical : 0 = horizon, 1600 pas = 90° (TILT_MAX_STEPS)
+# Champ de vision horizontal de la caméra, en degrés : celle du modèle du firmware (bloc 6,
+# Logitech C920 en 1920 x 1080, 78° en diagonale, soit 70,4° en horizontal). Sert à la boussole.
+CAMERA_HFOV_DEG = 70.4
+# Suivi automatique : il tourne sur l'ESP32 (filtre de Kalman, latence compensée), ses
+# réglages sont dans le bloc 6 de Gilles/src/main.cpp.
 # Vitesses du mode manuel (délai d'un demi-pas, en µs : petit = rapide)
 MANUAL_SPEEDS_US = {"slow": 4000, "normal": 1500, "fast": 600}
 

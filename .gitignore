@@ -28,5 +28,6 @@ datasets/
 models/*
 !models/README.md
 
-# Low-level motor control (ESP32 firmware, serial protocol, keyboard)
-Gilles/
+# ESP32 firmware (Gilles/): build outputs only
+Gilles/.pio/
+Gilles/build/
