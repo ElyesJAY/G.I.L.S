@@ -200,12 +200,34 @@ constexpr uint32_t AIM_UPDATE_MS = 10;         // recalcul de la visée
 constexpr uint32_t CAMERA_LATENCY_MS = 80;
 // Même délai pour les cibles que G.I.L.S envoie par USB (trames F0) : caméra, DeepStream,
 // serveur web, USB. À MESURER de la même façon.
-constexpr uint32_t VIRTUAL_TARGET_LATENCY_MS = 100;
+constexpr uint32_t VIRTUAL_TARGET_LATENCY_MS = 200;
 // Avance pour compenser le freinage des moteurs sur la consigne. 20 ms était le meilleur
 // réglage en simulation (test/host) ; au-delà de 50 ms, c'est pire.
 constexpr float AIM_LEAD_S = 0.02f;
 // Logitech C920 en 1920 x 1080, champ diagonal de 78°. À changer avec la caméra.
 constexpr float CAMERA_WIDTH = 1920.0f, CAMERA_HEIGHT = 1080.0f, CAMERA_DIAGONAL_FOV = 78.0f;
+
+// ---- 6 ter. MODE DE SUIVI ----
+// 1 = CENTRAGE SIMPLE : chaque axe tourne à une vitesse proportionnelle à l'écart entre la
+//     détection et le centre de l'image (en degrés), avec une zone morte au centre. Pas de
+//     prédiction ni de retour au repos : cible perdue, la tourelle finit son mouvement vers le
+//     dernier endroit vu puis s'arrête sur place. La détection est replacée avec la position de
+//     la tourelle au moment de la prise de vue (CAMERA_LATENCY_MS / VIRTUAL_TARGET_LATENCY_MS),
+//     pour ne pas dépasser la cible.
+// 0 = suivi avec filtre de Kalman, anticipation et retour au repos (réglages 6 et 6 bis).
+#ifndef GILS_SIMPLE_CENTERING
+#define GILS_SIMPLE_CENTERING 1
+#endif
+constexpr bool SIMPLE_CENTERING = GILS_SIMPLE_CENTERING != 0;
+constexpr float CENTER_GAIN_PER_S = 3.0f;        // vitesse (°/s) par degré d'écart. Oscille : baisser ; traîne : monter
+constexpr float CENTER_DEADBAND_DEG = 0.5f;      // l'axe s'arrête quand l'écart passe sous cette valeur...
+constexpr float CENTER_RESTART_DEG = 1.5f;       // ...et ne repart que s'il dépasse celle-ci (pas de tremblement)
+constexpr float CENTER_MAX_DEG_PER_S = 150.0f;   // vitesse maximale de chaque axe en suivi
+constexpr float CENTER_START_DEG_PER_S = 3.0f;   // vitesse de démarrage, sans rampe (petite = départ doux)
+constexpr float CENTER_ACCELERATION_DEG_PER_S2 = 400.0f; // rampes d'accélération et de freinage du suivi
+constexpr uint32_t CENTER_HOLD_MS = 1000;        // sans détection depuis ce temps : arrêt sur place
+static_assert(CENTER_DEADBAND_DEG > 0.0f && CENTER_RESTART_DEG >= CENTER_DEADBAND_DEG,
+              "Bloc 6 ter : il faut 0 < CENTER_DEADBAND_DEG <= CENTER_RESTART_DEG");
 // Les réglages du filtre de Kalman sont dans la structure AutoTracking, plus bas
 // (chercher « KalmanPredictor predictor »).
 
@@ -291,6 +313,11 @@ struct AutoTracking {
     tracking::Direction aim{0.0f, 0.0f};       // where the turret is heading
     int32_t targets[2] = {0, 0};               // aim in steps: pitch, yaw
     uint32_t lastAimUpdateMs = 0;
+    // Simple centering (SIMPLE_CENTERING): last detection, in world angles, and per axis
+    // (pitch, yaw) whether the axis is moving towards it (dead-band hysteresis).
+    bool hasCenterTarget = false;
+    tracking::Direction centerTarget{0.0f, 0.0f};
+    bool centering[2] = {false, false};
 };
 
 AutoTracking autoTracking;
@@ -376,6 +403,8 @@ void setAutoTracking(bool enabled)
     autoTracking.state = enabled ? AutoState::Idle : AutoState::Disabled;
     autoTracking.predictor.reset();
     autoTracking.hasAim = false;
+    autoTracking.hasCenterTarget = false;
+    autoTracking.centering[0] = autoTracking.centering[1] = false;
 }
 
 // Returns true when the frame refreshes the control timeout.
@@ -570,8 +599,12 @@ Direction directionForTarget(const Axis& axis, int32_t target)
 // Advances an axis's speed profile. Returns the step it takes now: +1, -1 or 0.
 // stopAt: position the axis must brake for and land on exactly (target or travel limit).
 // manual: releasing the request brakes hard instead of following the gentle profile.
-int32_t updateAxis(Axis& axis, Direction requestedDirection, uint32_t cruiseHalfPeriodUs,
-                   const int32_t* stopAt, bool manual)
+// cruiseSpeed: steps/s to reach and hold. acceleration: ramp up and down (steps/s²).
+// startSpeedCap: highest speed taken at once from rest, without a ramp.
+int32_t updateAxisAtSpeed(Axis& axis, Direction requestedDirection, float cruiseSpeedRequested,
+                          const int32_t* stopAt, bool manual,
+                          float acceleration = ACCELERATION_STEPS_PER_S2,
+                          float startSpeedCap = START_SPEED_STEPS_PER_S)
 {
     if (axis.direction == Direction::Stopped) {
         if (requestedDirection != Direction::Stopped) {
@@ -587,8 +620,8 @@ int32_t updateAxis(Axis& axis, Direction requestedDirection, uint32_t cruiseHalf
         return 0;
     }
 
-    const float cruiseSpeed = min(500000.0f / cruiseHalfPeriodUs, AXIS_MAX_SPEED_STEPS_PER_S);
-    const float startSpeed = min(START_SPEED_STEPS_PER_S, cruiseSpeed);
+    const float cruiseSpeed = min(cruiseSpeedRequested, AXIS_MAX_SPEED_STEPS_PER_S);
+    const float startSpeed = min(startSpeedCap, cruiseSpeed);
     const bool keepGoing = requestedDirection == axis.direction;
     float targetSpeed = keepGoing ? cruiseSpeed : startSpeed;
     const float speed = axis.speedStepsPerS;
@@ -597,7 +630,7 @@ int32_t updateAxis(Axis& axis, Direction requestedDirection, uint32_t cruiseHalf
     // within the remaining steps (v² = v0² + 2a·d), then stop exactly on it.
     if (keepGoing && stopAt != nullptr) {
         const float stepsAfterThis = static_cast<float>(abs(*stopAt - axis.position) - 1);
-        targetSpeed = min(targetSpeed, sqrtf(startSpeed * startSpeed + 2.0f * ACCELERATION_STEPS_PER_S2 * stepsAfterThis));
+        targetSpeed = min(targetSpeed, sqrtf(startSpeed * startSpeed + 2.0f * acceleration * stepsAfterThis));
     }
 
     // Slow down to the start speed before stopping or reversing.
@@ -608,15 +641,14 @@ int32_t updateAxis(Axis& axis, Direction requestedDirection, uint32_t cruiseHalf
         return 0;
     }
 
-    const float deceleration = (!keepGoing && manual) ? MANUAL_STOP_DECELERATION_STEPS_PER_S2
-                                                      : ACCELERATION_STEPS_PER_S2;
+    const float deceleration = (!keepGoing && manual) ? MANUAL_STOP_DECELERATION_STEPS_PER_S2 : acceleration;
 
     // v² = v0² ± 2a for each step travelled.
     float nextSpeed;
     if (speed < startSpeed) {
         nextSpeed = startSpeed;
     } else if (speed < targetSpeed) {
-        nextSpeed = min(sqrtf(speed * speed + 2.0f * ACCELERATION_STEPS_PER_S2), targetSpeed);
+        nextSpeed = min(sqrtf(speed * speed + 2.0f * acceleration), targetSpeed);
     } else {
         nextSpeed = max(sqrtf(max(speed * speed - 2.0f * deceleration, 0.0f)), targetSpeed);
     }
@@ -640,6 +672,13 @@ int32_t updateAxis(Axis& axis, Direction requestedDirection, uint32_t cruiseHalf
         axis.position = 0;
     }
     return step;
+}
+
+// Same, with the cruise speed given as a half-period of the step signal (the page's unit).
+int32_t updateAxis(Axis& axis, Direction requestedDirection, uint32_t cruiseHalfPeriodUs,
+                   const int32_t* stopAt, bool manual)
+{
+    return updateAxisAtSpeed(axis, requestedDirection, 500000.0f / cruiseHalfPeriodUs, stopAt, manual);
 }
 
 // Sends one step pulse at a time until the motor reaches target, never faster than
@@ -758,7 +797,12 @@ void onDetection(float x, float y, uint32_t nowMs, uint32_t latencyMs)
     autoTracking.hasDetection = true;
     autoTracking.lastDetectionMs = nowMs;
     if (autoTracking.enabled) {
-        autoTracking.predictor.addDetection(autoTracking.detection, takenMs);
+        if (SIMPLE_CENTERING) {
+            autoTracking.centerTarget = autoTracking.detection;
+            autoTracking.hasCenterTarget = true;
+        } else {
+            autoTracking.predictor.addDetection(autoTracking.detection, takenMs);
+        }
         autoTracking.state = AutoState::Tracking;
     }
 }
@@ -766,7 +810,9 @@ void onDetection(float x, float y, uint32_t nowMs, uint32_t latencyMs)
 void onNoTarget()
 {
     autoTracking.hasDetection = false;
-    if (autoTracking.state == AutoState::Tracking) {
+    // Simple centering: a missed frame changes nothing; the state follows the time since the
+    // last detection (updateAutoTracking), so one missed frame does not stop the turret.
+    if (!SIMPLE_CENTERING && autoTracking.state == AutoState::Tracking) {
         autoTracking.state = AutoState::Coasting;
     }
 }
@@ -826,6 +872,16 @@ void updateAutoTracking(uint32_t nowMs)
     if (a.state == AutoState::Tracking && sinceDetection > DETECTION_TIMEOUT_MS) {
         a.state = AutoState::Coasting;
     }
+    if (SIMPLE_CENTERING) {
+        // Lost: finish the move towards where the target was last seen, then stop on the spot.
+        if (a.state == AutoState::Coasting && sinceDetection > CENTER_HOLD_MS) {
+            a.state = AutoState::Idle;
+            a.hasCenterTarget = false;
+        }
+        a.hasAim = a.hasCenterTarget;
+        a.aim = a.centerTarget;
+        return;
+    }
     if (a.state == AutoState::Coasting && sinceDetection > COAST_MS) {
         a.state = AutoState::Returning;
         a.predictor.reset();
@@ -849,6 +905,49 @@ void updateAutoTracking(uint32_t nowMs)
         a.targets[0] = tracking::pitchStepsFor(a.aim.pitchDegrees, rigGeometry());
         a.targets[1] = yawAimSteps(a.aim.yawDegrees);
     }
+}
+
+// Simple centering (SIMPLE_CENTERING): one step of axis i (0 = pitch, 1 = yaw) towards the
+// last detection, at a speed proportional to the angle left, with a dead band at the centre.
+int32_t centerAxis(int i)
+{
+    AutoTracking& a = autoTracking;
+    Axis& axis = axes[i];
+    Direction direction = Direction::Stopped;
+    float degreesPerS = 0.0f;
+    float error = 0.0f;
+    if (a.hasCenterTarget && (a.state == AutoState::Tracking || a.state == AutoState::Coasting)) {
+        // Angle still to turn: from where the camera points now to where the target was seen.
+        const tracking::Direction camera = cameraDirection();
+        error = i == 1 ? tracking::wrap180(a.centerTarget.yawDegrees - camera.yawDegrees)
+                       : a.centerTarget.pitchDegrees - camera.pitchDegrees;
+        const float size = fabsf(error);
+        if (a.centering[i] ? size < CENTER_DEADBAND_DEG : size > CENTER_RESTART_DEG) {
+            a.centering[i] = !a.centering[i];
+        }
+        if (a.centering[i]) {
+            direction = error > 0.0f ? Direction::Clockwise : Direction::Counterclockwise;
+            degreesPerS = min(CENTER_GAIN_PER_S * size, CENTER_MAX_DEG_PER_S);
+        }
+    } else {
+        a.centering[i] = false;
+    }
+    // Axis steps per degree; the yaw side follows the direction of travel.
+    const float stepsPerDegree = i == 0 ? static_cast<float>(TILT_MAX_STEPS) / 90.0f
+                                        : static_cast<float>(error >= 0.0f ? PAN_TURN_CW_STEPS : -PAN_TURN_CCW_STEPS) / 360.0f;
+    const float startSpeed = CENTER_START_DEG_PER_S * stepsPerDegree;
+    // Stopping: brake down to the start speed, then stop.
+    const float cruise = direction == Direction::Stopped ? startSpeed : max(degreesPerS * stepsPerDegree, 1.0f);
+    const float acceleration = CENTER_ACCELERATION_DEG_PER_S2 * stepsPerDegree;
+    if (!axis.wraps && direction != Direction::Stopped) {
+        // Limited axis: brake onto the travel limit, never past it.
+        const int32_t limit = direction == Direction::Clockwise ? axis.maxPosition : axis.minPosition;
+        if (directionForTarget(axis, limit) != direction) {
+            direction = Direction::Stopped;
+        }
+        return updateAxisAtSpeed(axis, direction, cruise, &limit, false, acceleration, startSpeed);
+    }
+    return updateAxisAtSpeed(axis, direction, cruise, nullptr, false, acceleration, startSpeed);
 }
 
 bool autoDrivesMotors()
@@ -923,7 +1022,9 @@ void loop()
     for (int i = 0; i < differential::AXES; ++i) {
         Axis& axis = axes[i];
         int32_t step = 0;
-        if (autoDrives) {
+        if (SIMPLE_CENTERING && autoTracking.enabled) {
+            step = centerAxis(i); // also brakes gently to a stop when there is nothing to follow
+        } else if (autoDrives) {
             const int32_t stopAt = stopPositionFor(axis, autoTracking.targets[i]);
             step = updateAxis(axis, directionForTarget(axis, stopAt), DEFAULT_HALF_PERIOD_US, &stopAt, false);
         } else if (autoTracking.enabled) {
