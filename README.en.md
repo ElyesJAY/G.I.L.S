@@ -351,8 +351,13 @@ keeps prediction and return to rest (500 ms since the last detection).
 - **Modes**: `STOP` (at startup and after every reconnect), `MANUAL` (keyboard arrows or buttons,
   held down; released automatically if the page closes), `AUTO TRACK` (follows the detected target).
   In auto track, the latest available target goes to the ESP32, which tracks it itself: target direction from the
-  turret's position when the frame was taken (latency compensated), Kalman filter, lead.
-  Target lost: it follows the prediction for a short while, then returns to rest.
+  turret's position when the frame was taken (latency compensated), then **velocity centering**: each axis turns
+  at the target's speed (Kalman filter), plus a correction proportional to the remaining error.
+  Target lost: it follows the prediction for a short while, then stops where it is.
+  Motor steps are generated alone on one ESP32 core, USB and computations on the other.
+  Settings in `Gilles/src/main.cpp`, block 6 ter (`CENTER_…`) and `VIRTUAL_TARGET_LATENCY_MS`;
+  if the turret oscillates around a moving target, increase `VIRTUAL_TARGET_LATENCY_MS`,
+  or set `CENTER_FEEDFORWARD` to 0 to go back to plain proportional centering.
 - **Compass** (top view): 0° = position at startup (or after `Zero here`), cone = camera field of view, dot = target.
 - **Angles** horizontal / vertical read from the ESP32, target angle relative to the camera axis, command sent.
 - **Invert H / V** if a motor spins the wrong way in manual (auto track follows the direction set in the firmware).

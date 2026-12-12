@@ -46,8 +46,9 @@ void battement()
 
 // La cible vue par la caméra au moment de la prise de vue (il y a VIRTUAL_TARGET_LATENCY_MS),
 // envoyée en F0 ; F1 si elle est hors de l'image. bruitDeg : tremblement de la boîte YOLO.
+// Cible mobile : passer sa position à l'instant de la prise de vue, pas sa position actuelle.
 std::mt19937 hasard(42);
-void envoyerCible(tracking::Direction cible, float bruitDeg = 0.0f)
+void envoyerCible(tracking::Direction cible, float bruitDeg = 0.0f, uint32_t latenceMs = VIRTUAL_TARGET_LATENCY_MS)
 {
     std::normal_distribution<float> bruit(0.0f, bruitDeg);
     if (bruitDeg > 0.0f) {
@@ -55,7 +56,7 @@ void envoyerCible(tracking::Direction cible, float bruitDeg = 0.0f)
         cible.pitchDegrees += bruit(hasard);
     }
     float x = 0.0f, y = 0.0f;
-    const tracking::Direction pose = autoTracking.poses.at(millis() - VIRTUAL_TARGET_LATENCY_MS);
+    const tracking::Direction pose = autoTracking.poses.at(millis() - latenceMs);
     if (!tracking::imagePointOf(cible, pose, cameraModel(), x, y) || x < 0.0f || x > 1.0f || y < 0.0f || y > 1.0f) {
         envoyer({CONTROL_FRAME_START, CONTROL_VISION_NONE});
         return;
@@ -155,22 +156,81 @@ void test_cible_mobile()
     titre("Cible mobile à 10°/s en pan : suivi continu, sans à-coups");
     const uint64_t depart = fake::nowUs;
     const tracking::Direction origine = cameraDirection();
-    auto cibleA = [&] {
-        const float s = static_cast<float>((fake::nowUs - depart) / 1e6);
+    // Position de la cible decalageMs après maintenant ; la caméra la voit avec VIRTUAL_TARGET_LATENCY_MS de retard.
+    auto cibleA = [&](int64_t decalageMs = 0) {
+        const float s = static_cast<float>((static_cast<int64_t>(fake::nowUs - depart) + decalageMs * 1000) / 1e6);
         return tracking::Direction{origine.yawDegrees + 10.0f * s, origine.pitchDegrees};
     };
-    tourner(1500, [&] { battement(); envoyerCible(cibleA()); });
+    const int64_t prise = -static_cast<int64_t>(VIRTUAL_TARGET_LATENCY_MS);
+    tourner(1500, [&] { battement(); envoyerCible(cibleA(prise)); });
     remettreAZero();
     double ecartMax = 0.0;
     for (int k = 0; k < 20; ++k) {
-        tourner(100, [&] { battement(); envoyerCible(cibleA()); });
+        tourner(100, [&] { battement(); envoyerCible(cibleA(prise)); });
         ecartMax = std::max(ecartMax, ecart(cameraDirection(), cibleA()));
     }
-    // Retard naturel d'une loi proportionnelle : vitesse / gain = 10 / CENTER_GAIN_PER_S.
-    verifier(ecartMax <= 6.0, "retard sur la cible : " + nombre(ecartMax) + "° au plus (≤ 6°)");
+    // Loi proportionnelle seule : retard permanent de 10 / CENTER_GAIN_PER_S ≈ 3,3° ; avec la
+    // vitesse de la cible reprise (CENTER_FEEDFORWARD), la tourelle reste calée dessus.
+    verifier(ecartMax <= 1.5, "écart avec la cible : " + nombre(ecartMax) + "° au plus (≤ 1,5°)");
     verifier(releve.changementsDeSens[1] == 0, "pan toujours dans le même sens (" + std::to_string(releve.changementsDeSens[1])
                                                      + " changement(s))");
     verifier(releve.pas[1] > 0, "le pan avance : " + std::to_string(releve.pas[1]) + " pas en 2 s");
+}
+
+void test_cible_rapide_calee()
+{
+    titre("Cible à 20°/s en pan et 5°/s en tilt : tourelle calée sur sa vitesse, sans retard permanent");
+    const uint64_t depart = fake::nowUs;
+    const tracking::Direction origine = cameraDirection();
+    auto cibleA = [&](int64_t decalageMs = 0) {
+        const float s = static_cast<float>((static_cast<int64_t>(fake::nowUs - depart) + decalageMs * 1000) / 1e6);
+        return tracking::Direction{origine.yawDegrees + 20.0f * s, origine.pitchDegrees + 5.0f * s};
+    };
+    const int64_t prise = -static_cast<int64_t>(VIRTUAL_TARGET_LATENCY_MS); // image prise avec ce retard
+    tourner(3000, [&] { battement(); envoyerCible(cibleA(prise)); }); // mise en vitesse
+    remettreAZero();
+    double ecartMax = 0.0;
+    for (int k = 0; k < 20; ++k) {
+        tourner(100, [&] { battement(); envoyerCible(cibleA(prise)); });
+        ecartMax = std::max(ecartMax, ecart(cameraDirection(), cibleA()));
+    }
+    // Centrage proportionnel seul : retard permanent de 20 / CENTER_GAIN_PER_S ≈ 6,7°.
+    verifier(ecartMax <= 1.5, "écart une fois calée : " + nombre(ecartMax) + "° au plus (≤ 1,5°)");
+    verifier(releve.changementsDeSens[0] + releve.changementsDeSens[1] == 0, "aucun aller-retour");
+    // Arrêt de la cible : la tourelle se pose sans osciller.
+    const tracking::Direction arret = cibleA();
+    tourner(3000, [&] { battement(); envoyerCible(arret); }); // immobile : même position à la prise de vue
+    verifier(ecart(cameraDirection(), arret) <= CENTER_RESTART_DEG, "cible arrêtée : centrée à "
+                 + nombre(ecart(cameraDirection(), arret)) + "°");
+}
+
+// La latence réglée n'est qu'une estimation : avec une latence réelle de 50 ou de 300 ms,
+// le centrage en vitesse doit rester calé, sans osciller.
+void test_latence_mal_reglee()
+{
+    for (const uint32_t latence : {50u, 300u}) {
+        titre(("Latence réelle de " + std::to_string(latence) + " ms (réglée à " + std::to_string(VIRTUAL_TARGET_LATENCY_MS)
+               + " ms), cible à 15°/s : suivi stable").c_str());
+        const uint64_t depart = fake::nowUs;
+        const tracking::Direction origine = cameraDirection();
+        auto cibleA = [&](int64_t decalageMs = 0) {
+            const float s = static_cast<float>((static_cast<int64_t>(fake::nowUs - depart) + decalageMs * 1000) / 1e6);
+            return tracking::Direction{origine.yawDegrees + 15.0f * s, origine.pitchDegrees};
+        };
+        const int64_t prise = -static_cast<int64_t>(latence);
+        tourner(3000, [&] { battement(); envoyerCible(cibleA(prise), 0.0f, latence); });
+        remettreAZero();
+        double ecartMax = 0.0;
+        for (int k = 0; k < 30; ++k) {
+            tourner(100, [&] { battement(); envoyerCible(cibleA(prise), 0.0f, latence); });
+            ecartMax = std::max(ecartMax, ecart(cameraDirection(), cibleA()));
+        }
+        verifier(ecartMax <= 2.0, "écart : " + nombre(ecartMax) + "° au plus (≤ 2°)");
+        verifier(releve.changementsDeSens[1] <= 2, "pas d'oscillation (changements de sens du pan : "
+                                                       + std::to_string(releve.changementsDeSens[1]) + ")");
+        const tracking::Direction arret = cibleA();
+        tourner(2000, [&] { battement(); envoyerCible(arret, 0.0f, latence); });
+    }
 }
 
 void test_images_manquees()
@@ -240,6 +300,8 @@ int main()
     test_armement();
     test_cible_immobile();
     test_cible_mobile();
+    test_cible_rapide_calee();
+    test_latence_mal_reglee();
     test_images_manquees();
     test_cible_perdue();
     test_liaison_perdue();

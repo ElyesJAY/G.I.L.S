@@ -351,8 +351,13 @@ toujours active conserve la prédiction, puis le retour au repos (500 ms depuis 
 - **Modes** : `ARRÊT` (au démarrage et après chaque reconnexion), `MANUEL` (flèches du clavier ou boutons,
   à maintenir ; relâchés automatiquement si la page se ferme), `SUIVI AUTO` (suit la cible détectée).
   En suivi auto, la dernière cible disponible part vers l'ESP32, qui fait le suivi lui-même : direction de la cible
-  avec la position de la tourelle au moment de la prise de vue (latence compensée), filtre de Kalman, anticipation.
-  Cible perdue : il continue sur la prédiction un court instant, puis revient au repos.
+  avec la position de la tourelle au moment de la prise de vue (latence compensée), puis **centrage en vitesse** :
+  chaque axe tourne à la vitesse de la cible (filtre de Kalman), plus une correction proportionnelle à l'écart.
+  Cible perdue : il continue sur la prédiction un court instant, puis s'arrête sur place.
+  Les pas des moteurs sont générés seuls sur un cœur de l'ESP32, l'USB et les calculs sur l'autre.
+  Réglages dans `Gilles/src/main.cpp`, bloc 6 ter (`CENTER_…`) et `VIRTUAL_TARGET_LATENCY_MS` ;
+  si la tourelle oscille autour d'une cible qui se déplace, augmenter `VIRTUAL_TARGET_LATENCY_MS`,
+  ou mettre `CENTER_FEEDFORWARD` à 0 pour revenir au centrage proportionnel simple.
 - **Boussole** (vue de dessus) : 0° = position au démarrage (ou après `Zéro ici`), cône = champ de la caméra, point = cible.
 - **Angles** horizontal / vertical lus sur l'ESP32, angle de la cible par rapport à l'axe de la caméra, commande envoyée.
 - **Inverser H / V** si un moteur tourne à l'envers en manuel (le suivi auto suit le sens réglé dans le firmware).

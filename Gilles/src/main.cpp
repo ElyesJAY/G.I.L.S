@@ -199,7 +199,9 @@ constexpr uint32_t AIM_UPDATE_MS = 10;         // recalcul de la visée
 // en sens inverse, diminuer.
 constexpr uint32_t CAMERA_LATENCY_MS = 80;
 // Même délai pour les cibles que G.I.L.S envoie par USB (trames F0) : caméra, DeepStream,
-// serveur web, USB. À MESURER de la même façon.
+// serveur web, USB. À MESURER de la même façon. En simulation, le centrage en vitesse
+// (bloc 6 ter) reste à moins de 2° d'une cible à 30°/s pour une latence réelle de 30 à 300 ms
+// avec 200 ; au-delà de 300 ms réels, il oscille autour de la cible : monter cette valeur.
 constexpr uint32_t VIRTUAL_TARGET_LATENCY_MS = 200;
 // Avance pour compenser le freinage des moteurs sur la consigne. 20 ms était le meilleur
 // réglage en simulation (test/host) ; au-delà de 50 ms, c'est pire.
@@ -208,12 +210,17 @@ constexpr float AIM_LEAD_S = 0.02f;
 constexpr float CAMERA_WIDTH = 1920.0f, CAMERA_HEIGHT = 1080.0f, CAMERA_DIAGONAL_FOV = 78.0f;
 
 // ---- 6 ter. MODE DE SUIVI ----
-// 1 = CENTRAGE SIMPLE : chaque axe tourne à une vitesse proportionnelle à l'écart entre la
-//     détection et le centre de l'image (en degrés), avec une zone morte au centre. Pas de
-//     prédiction ni de retour au repos : cible perdue, la tourelle finit son mouvement vers le
-//     dernier endroit vu puis s'arrête sur place. La détection est replacée avec la position de
-//     la tourelle au moment de la prise de vue (CAMERA_LATENCY_MS / VIRTUAL_TARGET_LATENCY_MS),
-//     pour ne pas dépasser la cible.
+// 1 = CENTRAGE EN VITESSE : chaque axe tourne à la vitesse de la cible (estimée par le filtre
+//     de Kalman à partir des dernières détections, CENTER_FEEDFORWARD), plus une correction
+//     proportionnelle à l'écart restant (CENTER_GAIN_PER_S). La tourelle accompagne la cible au
+//     lieu de la poursuivre avec un retard permanent. Cible quasi immobile (hystérésis entre
+//     CENTER_STATIC_DEG_PER_S et CENTER_MOVING_DEG_PER_S) : centrage simple sur la dernière
+//     détection, avec la zone morte à hystérésis, sans anticipation (pas de tremblement).
+//     Pas de retour au repos : cible perdue, la tourelle suit encore la prédiction pendant
+//     COAST_MS, finit son mouvement vers le dernier point estimé puis s'arrête sur place.
+//     La détection est replacée avec la position de la tourelle au moment de la prise de vue
+//     (CAMERA_LATENCY_MS / VIRTUAL_TARGET_LATENCY_MS).
+//     CENTER_FEEDFORWARD = 0 redonne le centrage proportionnel simple.
 // 0 = suivi avec filtre de Kalman, anticipation et retour au repos (réglages 6 et 6 bis).
 #ifndef GILS_SIMPLE_CENTERING
 #define GILS_SIMPLE_CENTERING 1
@@ -224,8 +231,19 @@ constexpr float CENTER_DEADBAND_DEG = 0.5f;      // l'axe s'arrête quand l'éca
 constexpr float CENTER_RESTART_DEG = 1.5f;       // ...et ne repart que s'il dépasse celle-ci (pas de tremblement)
 constexpr float CENTER_MAX_DEG_PER_S = 150.0f;   // vitesse maximale de chaque axe en suivi
 constexpr float CENTER_START_DEG_PER_S = 3.0f;   // vitesse de démarrage, sans rampe (petite = départ doux)
-constexpr float CENTER_ACCELERATION_DEG_PER_S2 = 400.0f; // rampes d'accélération et de freinage du suivi
+// Rampes d'accélération et de freinage du suivi. Pas plus de 200 : une erreur de latence fait
+// passer l'accélération de la tourelle pour un mouvement de la cible (erreur × accélération),
+// que l'anticipation amplifierait ; à 400, le suivi oscille dès 100 ms d'erreur.
+constexpr float CENTER_ACCELERATION_DEG_PER_S2 = 200.0f;
 constexpr uint32_t CENTER_HOLD_MS = 1000;        // sans détection depuis ce temps : arrêt sur place
+constexpr float CENTER_FEEDFORWARD = 1.0f;       // part de la vitesse de la cible reprise (1 = toute ; 0 = aucune)
+constexpr float CENTER_MOVING_DEG_PER_S = 4.0f;  // cible plus rapide que ça : suivie en vitesse, avec anticipation...
+constexpr float CENTER_STATIC_DEG_PER_S = 2.0f;  // ...jusqu'à redescendre sous celle-ci : centrage simple, zone morte
+// Nervosité de la cible pour le filtre en centrage (manœuvre, °/s²) : plus calme que le mode
+// Kalman (30), pour que la vitesse estimée ne suive pas le propre mouvement de la tourelle
+// quand la latence est mal réglée. À monter si la tourelle traîne dans les virages de la cible.
+constexpr float CENTER_MANEUVER_DEG_PER_S2 = 10.0f;
+static_assert(CENTER_MOVING_DEG_PER_S >= CENTER_STATIC_DEG_PER_S, "Bloc 6 ter : il faut CENTER_STATIC <= CENTER_MOVING");
 static_assert(CENTER_DEADBAND_DEG > 0.0f && CENTER_RESTART_DEG >= CENTER_DEADBAND_DEG,
               "Bloc 6 ter : il faut 0 < CENTER_DEADBAND_DEG <= CENTER_RESTART_DEG");
 // Les réglages du filtre de Kalman sont dans la structure AutoTracking, plus bas
@@ -304,7 +322,8 @@ struct AutoTracking {
     //    la C920 ; à augmenter si la visée tremble sur une cible immobile.
     //  - manœuvre : nervosité de la cible. À augmenter (50-80) si la visée traîne dans les
     //    virages, à baisser (15-20) si elle oscille sur une trajectoire régulière.
-    tracking::KalmanPredictor predictor{{0.3f, 30.0f, 180.0f, 600, 5.0f, 4.0f, 3}};
+    //  - en centrage (mode 1, bloc 6 ter), la manœuvre vaut CENTER_MANEUVER_DEG_PER_S2.
+    tracking::KalmanPredictor predictor{{0.3f, SIMPLE_CENTERING ? CENTER_MANEUVER_DEG_PER_S2 : 30.0f, 180.0f, 600, 5.0f, 4.0f, 3}};
     tracking::PoseHistory poses;
     uint32_t lastDetectionMs = 0;
     bool hasDetection = false;
@@ -318,6 +337,7 @@ struct AutoTracking {
     bool hasCenterTarget = false;
     tracking::Direction centerTarget{0.0f, 0.0f};
     bool centering[2] = {false, false};
+    bool targetMoving[2] = {false, false}; // per axis: followed in speed, with anticipation
 };
 
 AutoTracking autoTracking;
@@ -342,6 +362,47 @@ StepperMotor motors[differential::MOTORS] = {
 };
 
 differential::Mixer mixer(MIX, MIX_DENOMINATOR);
+
+// ---- Deux cœurs : les pas d'un côté, tout le reste de l'autre ----
+// Sur l'ESP32, move() tourne seul sur le cœur 1 : rampes des axes, mixage et impulsions STEP,
+// sans être retardé par l'USB, la Jetson, les calculs du suivi ni l'envoi des positions, qui
+// tournent sur le cœur 0 (communicate()). Les impulsions restent ainsi régulières à haute vitesse.
+// communicate() publie ce que move() doit faire (MotionRequest), move() le recopie : une copie
+// sous un verrou très court, dans un sens. Les compteurs des axes, écrits par move() seul, sont
+// lus tels quels par communicate() (entiers 32 bits : lecture atomique).
+// Sur PC (tests, simulateur), loop() appelle les deux à la suite, avec le même code.
+
+// What one axis must do in simple centering: computed by communicate(), applied by move().
+struct AxisVelocity {
+    Direction direction = Direction::Stopped;
+    float cruise = 0.0f;       // steps/s
+    float acceleration = 0.0f; // steps/s²
+    float startSpeed = 0.0f;   // steps/s
+};
+
+// Everything move() needs, published by communicate().
+struct MotionRequest {
+    ControlState control;          // keys or click move from the page
+    bool autoEnabled = true;       // auto tracking on (as at power-up)
+    bool autoDrives = false;       // Kalman mode: auto tracking drives towards autoTargets
+    int32_t autoTargets[2] = {0, 0};
+    AxisVelocity centering[2];     // simple centering: per axis (pitch, yaw)
+    uint32_t zeroRequests = 0;     // "zero here" frames received so far
+};
+
+MotionRequest publishedRequest;     // written by communicate(), read by move(), under the lock
+uint32_t zeroRequests = 0;          // "zero here" frames received (communicate() side)
+volatile uint32_t zeroApplied = 0;  // of which move() has applied
+
+#ifdef ARDUINO_ARCH_ESP32
+portMUX_TYPE motionLock = portMUX_INITIALIZER_UNLOCKED;
+struct MotionLockGuard {
+    MotionLockGuard() { portENTER_CRITICAL(&motionLock); }
+    ~MotionLockGuard() { portEXIT_CRITICAL(&motionLock); }
+};
+#else
+struct MotionLockGuard {}; // one thread on the PC: nothing to lock
+#endif
 
 void setEnabled(StepperMotor& motor, bool enabled)
 {
@@ -405,6 +466,7 @@ void setAutoTracking(bool enabled)
     autoTracking.hasAim = false;
     autoTracking.hasCenterTarget = false;
     autoTracking.centering[0] = autoTracking.centering[1] = false;
+    autoTracking.targetMoving[0] = autoTracking.targetMoving[1] = false;
 }
 
 // Returns true when the frame refreshes the control timeout.
@@ -434,14 +496,10 @@ bool applyFrame(ControlState& state, uint8_t header, const uint8_t* payload)
         return false;
     }
     if (header == CONTROL_ZERO) {
-        // Where the turret points becomes the horizon and pan 0, without moving: the axes stop,
-        // their counters restart from 0, and the tracking forgets poses taken in the old frame.
-        for (Axis& axis : axes) {
-            axis.direction = Direction::Stopped;
-            axis.speedStepsPerS = 0.0f;
-            axis.periodUs = 0;
-            axis.position = 0;
-        }
+        // Where the turret points becomes the horizon and pan 0, without moving: move() stops
+        // the axes and restarts their counters from 0 (zeroAxes()); the tracking forgets poses
+        // taken in the old frame, and records none until move() has applied the zero.
+        ++zeroRequests;
         state.heldKeys = 0;
         state.gotoActive = false;
         autoTracking.poses.clear();
@@ -800,9 +858,8 @@ void onDetection(float x, float y, uint32_t nowMs, uint32_t latencyMs)
         if (SIMPLE_CENTERING) {
             autoTracking.centerTarget = autoTracking.detection;
             autoTracking.hasCenterTarget = true;
-        } else {
-            autoTracking.predictor.addDetection(autoTracking.detection, takenMs);
         }
+        autoTracking.predictor.addDetection(autoTracking.detection, takenMs); // position + vitesse de la cible
         autoTracking.state = AutoState::Tracking;
     }
 }
@@ -873,13 +930,16 @@ void updateAutoTracking(uint32_t nowMs)
         a.state = AutoState::Coasting;
     }
     if (SIMPLE_CENTERING) {
-        // Lost: finish the move towards where the target was last seen, then stop on the spot.
+        // Lost: follow the prediction for COAST_MS, finish the move, then stop on the spot.
         if (a.state == AutoState::Coasting && sinceDetection > CENTER_HOLD_MS) {
             a.state = AutoState::Idle;
             a.hasCenterTarget = false;
+            a.predictor.reset();
         }
+        // Shown on the page: where the turret is heading (prediction included).
+        const bool predicting = a.predictor.valid() && sinceDetection <= COAST_MS;
         a.hasAim = a.hasCenterTarget;
-        a.aim = a.centerTarget;
+        a.aim = predicting ? a.predictor.predict(nowMs, AIM_LEAD_S) : a.centerTarget;
         return;
     }
     if (a.state == AutoState::Coasting && sinceDetection > COAST_MS) {
@@ -907,47 +967,81 @@ void updateAutoTracking(uint32_t nowMs)
     }
 }
 
-// Simple centering (SIMPLE_CENTERING): one step of axis i (0 = pitch, 1 = yaw) towards the
-// last detection, at a speed proportional to the angle left, with a dead band at the centre.
-int32_t centerAxis(int i)
+// Simple centering, communicate() side: what axis i (0 = pitch, 1 = yaw) must do now.
+// Moving target: speed = the target's own angular speed (Kalman filter, CENTER_FEEDFORWARD)
+// + CENTER_GAIN_PER_S x the angle left to the target estimated now (latency and AIM_LEAD_S
+// included). Still target (hysteresis on its speed): plain centering on the last detection,
+// with the dead band, exactly as before, so detection noise never makes it tremble.
+AxisVelocity centeringVelocity(int i, uint32_t nowMs)
 {
     AutoTracking& a = autoTracking;
-    Axis& axis = axes[i];
-    Direction direction = Direction::Stopped;
     float degreesPerS = 0.0f;
-    float error = 0.0f;
     if (a.hasCenterTarget && (a.state == AutoState::Tracking || a.state == AutoState::Coasting)) {
-        // Angle still to turn: from where the camera points now to where the target was seen.
+        // The target's speed on this axis, while the filter is fresh (prediction included).
+        const bool predicting = a.predictor.valid() && nowMs - a.lastDetectionMs <= COAST_MS;
+        const float speed = predicting ? (i == 1 ? a.predictor.yawSpeed() : a.predictor.pitchSpeed()) : 0.0f;
+        if (a.targetMoving[i] ? fabsf(speed) < CENTER_STATIC_DEG_PER_S : fabsf(speed) >= CENTER_MOVING_DEG_PER_S) {
+            a.targetMoving[i] = !a.targetMoving[i];
+        }
+        const bool moving = predicting && a.targetMoving[i];
+        // Where the target is now: predicted if it moves, else where it was last seen. Beyond the
+        // tilt travel the prediction is held at 0° / 90°: aim at the detection, to reach the limit.
+        tracking::Direction target = moving ? a.predictor.predict(nowMs, AIM_LEAD_S) : a.centerTarget;
+        if (i == 0 && (a.centerTarget.pitchDegrees < 0.0f || a.centerTarget.pitchDegrees > 90.0f)) {
+            target.pitchDegrees = a.centerTarget.pitchDegrees;
+        }
         const tracking::Direction camera = cameraDirection();
-        error = i == 1 ? tracking::wrap180(a.centerTarget.yawDegrees - camera.yawDegrees)
-                       : a.centerTarget.pitchDegrees - camera.pitchDegrees;
+        const float error = i == 1 ? tracking::wrap180(target.yawDegrees - camera.yawDegrees)
+                                   : target.pitchDegrees - camera.pitchDegrees;
         const float size = fabsf(error);
-        if (a.centering[i] ? size < CENTER_DEADBAND_DEG : size > CENTER_RESTART_DEG) {
+        const float targetSpeed = moving ? CENTER_FEEDFORWARD * speed : 0.0f;
+        if (moving) {
+            a.centering[i] = true; // moving target: follow it continuously, no dead band
+        } else if (a.centering[i] ? size < CENTER_DEADBAND_DEG : size > CENTER_RESTART_DEG) {
             a.centering[i] = !a.centering[i];
         }
         if (a.centering[i]) {
-            direction = error > 0.0f ? Direction::Clockwise : Direction::Counterclockwise;
-            degreesPerS = min(CENTER_GAIN_PER_S * size, CENTER_MAX_DEG_PER_S);
+            degreesPerS = constrain(targetSpeed + CENTER_GAIN_PER_S * error, -CENTER_MAX_DEG_PER_S, CENTER_MAX_DEG_PER_S);
         }
     } else {
         a.centering[i] = false;
     }
     // Axis steps per degree; the yaw side follows the direction of travel.
     const float stepsPerDegree = i == 0 ? static_cast<float>(TILT_MAX_STEPS) / 90.0f
-                                        : static_cast<float>(error >= 0.0f ? PAN_TURN_CW_STEPS : -PAN_TURN_CCW_STEPS) / 360.0f;
-    const float startSpeed = CENTER_START_DEG_PER_S * stepsPerDegree;
-    // Stopping: brake down to the start speed, then stop.
-    const float cruise = direction == Direction::Stopped ? startSpeed : max(degreesPerS * stepsPerDegree, 1.0f);
-    const float acceleration = CENTER_ACCELERATION_DEG_PER_S2 * stepsPerDegree;
+                                        : static_cast<float>(degreesPerS >= 0.0f ? PAN_TURN_CW_STEPS : -PAN_TURN_CCW_STEPS) / 360.0f;
+    AxisVelocity velocity;
+    velocity.startSpeed = CENTER_START_DEG_PER_S * stepsPerDegree;
+    velocity.acceleration = CENTER_ACCELERATION_DEG_PER_S2 * stepsPerDegree;
+    if (degreesPerS != 0.0f) {
+        velocity.direction = degreesPerS > 0.0f ? Direction::Clockwise : Direction::Counterclockwise;
+        velocity.cruise = max(fabsf(degreesPerS) * stepsPerDegree, 1.0f);
+    } else {
+        velocity.cruise = velocity.startSpeed; // stopping: brake down to the start speed, then stop
+    }
+    return velocity;
+}
+
+// Simple centering, move() side: one step of axis i at the speed communicate() asked for.
+int32_t centerAxis(int i, const AxisVelocity& velocity)
+{
+    Axis& axis = axes[i];
+    Direction direction = velocity.direction;
+    // A slow step (down to 1 step/s near a zero speed) must not hold the axis for its whole period
+    // when the request then speeds up, stops or turns back: wait no longer than the speed now
+    // requested allows (the start speed's period for a stop or a reversal).
+    if (axis.direction != Direction::Stopped) {
+        const float soonest = direction == axis.direction ? max(velocity.cruise, 1.0f) : velocity.startSpeed;
+        axis.periodUs = min(axis.periodUs, static_cast<uint32_t>(1000000.0f / soonest));
+    }
     if (!axis.wraps && direction != Direction::Stopped) {
         // Limited axis: brake onto the travel limit, never past it.
         const int32_t limit = direction == Direction::Clockwise ? axis.maxPosition : axis.minPosition;
         if (directionForTarget(axis, limit) != direction) {
             direction = Direction::Stopped;
         }
-        return updateAxisAtSpeed(axis, direction, cruise, &limit, false, acceleration, startSpeed);
+        return updateAxisAtSpeed(axis, direction, velocity.cruise, &limit, false, velocity.acceleration, velocity.startSpeed);
     }
-    return updateAxisAtSpeed(axis, direction, cruise, nullptr, false, acceleration, startSpeed);
+    return updateAxisAtSpeed(axis, direction, velocity.cruise, nullptr, false, velocity.acceleration, velocity.startSpeed);
 }
 
 bool autoDrivesMotors()
@@ -988,46 +1082,75 @@ void reportPositions()
     lastReportMs = nowMs;
 }
 
-} // namespace
-
-void setup()
+// "Zero here", applied by move(), which owns the axes: they stop where they are and their
+// counters restart from 0. The motors do not move (the mixer keeps its own targets).
+void zeroAxes()
 {
-    bootId = esp_random();
-    for (StepperMotor& motor : motors) {
-        pinMode(motor.enablePin, OUTPUT);
-        setEnabled(motor, motor.holdTorque);
-        pinMode(motor.stepPin, OUTPUT);
-        pinMode(motor.directionPin, OUTPUT);
-        digitalWrite(motor.stepPin, LOW);
-        digitalWrite(motor.directionPin, LOW);
-        if (motor.enabled) {
-            motor.lastEdgeUs = micros();
-            motor.holdOffUs = ENABLE_SETUP_US;
-        }
+    for (Axis& axis : axes) {
+        axis.direction = Direction::Stopped;
+        axis.speedStepsPerS = 0.0f;
+        axis.periodUs = 0;
+        axis.position = 0;
     }
-    Serial.begin(SERIAL_BAUD);
-    Serial2.begin(JETSON_BAUD, SERIAL_8N1, JETSON_RX_PIN, JETSON_TX_PIN);
 }
 
-void loop()
+// Communication side (core 0 on the ESP32): USB frames, Jetson lines, auto tracking, what the
+// axes must do, position reports. Never steps a motor.
+void communicate()
 {
-    autoTracking.poses.record(cameraDirection(), millis());
-    const ControlState state = readControlState(); // may switch auto tracking off
+    if (zeroApplied == zeroRequests) {
+        autoTracking.poses.record(cameraDirection(), millis()); // not while a zero is pending
+    }
+    const ControlState control = readControlState(); // may switch auto tracking off
     readJetson();
-    updateAutoTracking(millis());
-    const bool autoDrives = autoDrivesMotors();
+    const uint32_t nowMs = millis();
+    updateAutoTracking(nowMs);
+
+    MotionRequest request;
+    request.control = control;
+    request.autoEnabled = autoTracking.enabled;
+    request.autoDrives = autoDrivesMotors();
+    request.autoTargets[0] = autoTracking.targets[0];
+    request.autoTargets[1] = autoTracking.targets[1];
+    if (SIMPLE_CENTERING && autoTracking.enabled) {
+        for (int i = 0; i < differential::AXES; ++i) {
+            request.centering[i] = centeringVelocity(i, nowMs);
+        }
+    }
+    request.zeroRequests = zeroRequests;
+    {
+        MotionLockGuard guard;
+        publishedRequest = request;
+    }
+    reportPositions();
+}
+
+// Motion side (core 1 on the ESP32, alone): speed profiles of the axes, differential mix and
+// STEP pulses, from the last request of communicate(). Returns whether anything is moving.
+bool move()
+{
+    MotionRequest request;
+    {
+        MotionLockGuard guard;
+        request = publishedRequest;
+    }
+    if (request.zeroRequests != zeroApplied) {
+        zeroAxes();
+        zeroApplied = request.zeroRequests;
+    }
+    const ControlState& state = request.control;
 
     // Each axis plans its own movement, in axis steps, exactly as with one motor per axis.
     // On a click move or in auto tracking, each axis heads for its own target independently.
     for (int i = 0; i < differential::AXES; ++i) {
         Axis& axis = axes[i];
         int32_t step = 0;
-        if (SIMPLE_CENTERING && autoTracking.enabled) {
-            step = centerAxis(i); // also brakes gently to a stop when there is nothing to follow
-        } else if (autoDrives) {
-            const int32_t stopAt = stopPositionFor(axis, autoTracking.targets[i]);
+        if (SIMPLE_CENTERING && request.autoEnabled) {
+            step = centerAxis(i, request.centering[i]); // also brakes gently to a stop when there is nothing to follow
+        } else if (request.autoDrives) {
+            const int32_t stopAt = stopPositionFor(axis, request.autoTargets[i]);
             step = updateAxis(axis, directionForTarget(axis, stopAt), DEFAULT_HALF_PERIOD_US, &stopAt, false);
-        } else if (autoTracking.enabled) {
+        } else if (request.autoEnabled) {
             step = updateAxis(axis, Direction::Stopped, DEFAULT_HALF_PERIOD_US, nullptr, true); // idle, waiting for a target
         } else if (state.gotoActive) {
             // Limited pan: the page sends a yaw counter value as if the pan were endless;
@@ -1064,8 +1187,60 @@ void loop()
     for (const Axis& axis : axes) {
         moving |= axis.direction != Direction::Stopped;
     }
-    reportPositions();
-    if (!moving) {
+    return moving;
+}
+
+void beginSerialPorts()
+{
+    Serial.begin(SERIAL_BAUD);
+    Serial2.begin(JETSON_BAUD, SERIAL_8N1, JETSON_RX_PIN, JETSON_TX_PIN);
+}
+
+#ifdef ARDUINO_ARCH_ESP32
+// Core 0: the serial ports are opened here, so their interrupts run on this core, away from
+// the step pulses. About 1000 rounds a second (frames every 50 ms, detections 30 times a second).
+void communicationTask(void*)
+{
+    beginSerialPorts();
+    for (;;) {
+        communicate();
+        vTaskDelay(1); // also lets the idle task of core 0 run (watchdog)
+    }
+}
+#endif
+
+} // namespace
+
+void setup()
+{
+    bootId = esp_random();
+    for (StepperMotor& motor : motors) {
+        pinMode(motor.enablePin, OUTPUT);
+        setEnabled(motor, motor.holdTorque);
+        pinMode(motor.stepPin, OUTPUT);
+        pinMode(motor.directionPin, OUTPUT);
+        digitalWrite(motor.stepPin, LOW);
+        digitalWrite(motor.directionPin, LOW);
+        if (motor.enabled) {
+            motor.lastEdgeUs = micros();
+            motor.holdOffUs = ENABLE_SETUP_US;
+        }
+    }
+#ifdef ARDUINO_ARCH_ESP32
+    // Communication on core 0; loop() (core 1) keeps only the motors.
+    xTaskCreatePinnedToCore(communicationTask, "communication", 8192, nullptr, 2, nullptr, 0);
+#else
+    beginSerialPorts();
+#endif
+}
+
+// ESP32: core 1, the motors only. PC (tests, simulator): both sides in turn, same code.
+void loop()
+{
+#ifndef ARDUINO_ARCH_ESP32
+    communicate();
+#endif
+    if (!move()) {
         delay(1);
     }
 }
