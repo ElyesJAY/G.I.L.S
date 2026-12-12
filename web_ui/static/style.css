@@ -307,14 +307,31 @@ kbd { font-family: var(--mono); font-size: 9px; font-weight: 400; letter-spacing
 .seg .btn.active[data-mode="manual"] { color: var(--warn); border-color: var(--warn); background: #1a160b; }
 .seg .btn.active[data-mode="auto"] { color: var(--ok); border-color: var(--ok); background: #0c1a12; }
 .target .kv dd { font-size: 10px; }
-.manual { display: grid; grid-template-columns: 96px 1fr; gap: 12px; align-items: start; margin-top: 10px; }
-.manual[hidden] { display: none; }
-.manual .field { margin: 0; }
-.manual .hint { display: block; margin-top: 6px; }
+.tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--line, #2a2f36); margin-bottom: 10px; }
+.tab { background: none; border: 0; border-bottom: 2px solid transparent; color: inherit; opacity: .6; cursor: pointer;
+       font: inherit; font-size: 11px; letter-spacing: .06em; padding: 6px 10px; margin-bottom: -1px; }
+.tab:hover { opacity: .9; }
+.tab.active { opacity: 1; border-bottom-color: var(--warn); color: var(--warn); }
+.tab-page[hidden] { display: none; }
+.manual { display: grid; justify-items: center; gap: 10px; margin-top: 4px; }
+.manual .field { margin: 0; width: 100%; }
+.manual .hint { display: block; text-align: center; }
+.manual-note { margin: 0; font-size: 11px; text-align: center; }
+.manual-note.off { opacity: .6; }
+.manual-note.ok { color: var(--warn); }
+.manual-note.busy { color: var(--ok); }
+.pad.big { grid-template-columns: repeat(3, 56px); grid-template-rows: repeat(3, 48px); gap: 5px;
+           grid-template-areas: ". up ." "left mid right" ". down ."; }
+.pad.big .btn { font-size: 16px; }
+.pad .btn:disabled { opacity: .35; }
+.pad-pos { display: flex; align-items: center; justify-content: center; text-align: center; white-space: pre;
+           font-size: 10px; opacity: .8; font-variant-numeric: tabular-nums; }
 .pad { display: grid; grid-template-columns: repeat(3, 30px); grid-template-rows: repeat(3, 26px); gap: 3px; grid-template-areas: ". up ." "left . right" ". down ."; }
 .pad .btn { height: auto; padding: 0; font-size: 10px; touch-action: none; user-select: none; }
 .pad .btn.held { color: var(--warn); border-color: var(--warn); background: #1a160b; }
-.turret-opts { display: flex; align-items: center; gap: 12px; margin-top: 10px; }
+.turret-opts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 10px; }
+.turret-opts > * { white-space: nowrap; }
+.turret-opts .btn.small { padding: 0 10px; }
 .btn.small { height: 24px; padding: 0 10px; font-size: 10px; }
 
 /* ---------- tracking banner (over the video) ---------- */
@@ -368,3 +385,5 @@ kbd { font-family: var(--mono); font-size: 9px; font-weight: 400; letter-spacing
   .layout { grid-template-columns: 1fr; }
   .viewer { min-height: 56vh; }
 }
+
+.turret-opts .opts-break { flex-basis: 100%; height: 0; }

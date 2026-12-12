@@ -61,6 +61,7 @@ POSITION_STALE_S = 1.0
 CONNECT_TIMEOUT_S = 2.0  # laisse à l'ESP32 le temps de démarrer après l'ouverture USB
 WRITE_TIMEOUT_S = 0.05  # ne pas bloquer le fil série au-delà d'un battement
 TARGET_STALE_S = 0.3
+HOME_TIMEOUT_S = 30.0  # abandon du retour en position initiale s'il n'arrive pas (axe bloqué)
 ZERO_POSITION_FRAME = bytes((0xFF, 0xC0))
 # G1 identifie le protocole avec arrêt sur perte USB ; l'identifiant change à chaque démarrage.
 # Angles du suivi (détection yaw / pitch, visée yaw / pitch) en dixièmes de degré, « - » si absents.
@@ -151,13 +152,23 @@ class SimulatedLink:
         self.tracking, self.target, self.target_at = False, None, 0.0
         self.boot_id = time.monotonic_ns() & 0xFFFFFFFF
         self.stop_latched = False
+        self.goto: Optional[tuple[int, int]] = None  # (vertical, horizontal) visés, en pas
 
     def write(self, frame: bytes) -> None:
         if frame == ZERO_POSITION_FRAME:
             self.pitch = self.yaw = 0.0
             self.keys, self.target = 0, None
+        elif len(frame) == 10 and frame[:2] == b"\xff\xd0":  # aller à une position (comme le firmware)
+            def position(b: bytes) -> int:
+                value = (b[0] << 14) | (b[1] << 7) | b[2]
+                return value - (1 << 21) if value & (1 << 20) else value
+            self.goto = (position(frame[2:5]), position(frame[5:8]))
+            self.keys, self.delay_us = 0, (frame[8] << 7) | frame[9]
+            self.tracking, self.target = False, None
+            self.last_frame_at = time.monotonic()
         elif len(frame) == 4 and frame[0] == 0xFF and frame[1] & 0xF0 == 0xB0:
             self.keys, self.delay_us = frame[1] & 0x0F, (frame[2] << 7) | frame[3]
+            self.goto = None
             self.last_frame_at = time.monotonic()
             if self.keys:
                 self.tracking, self.target = False, None  # comme le firmware : une touche coupe le suivi
@@ -201,6 +212,9 @@ class SimulatedLink:
         tilt_speed, pan_speed = self._tracking_speeds(now)
         self.pitch = min(max(self.pitch + tilt * steps + tilt_speed * seconds, 0.0), TILT_MAX_STEPS)
         self.yaw += pan * steps + pan_speed * seconds
+        if self.goto is not None and now - self.last_frame_at < 0.25:
+            toward = lambda value, goal: goal if abs(goal - value) <= steps else value + math.copysign(steps, goal - value)
+            self.pitch, self.yaw = toward(self.pitch, self.goto[0]), toward(self.yaw, self.goto[1])
         if abs(self.yaw) >= PAN_STEPS_PER_TURN:
             self.yaw = 0.0
         if now - self.last_report_at < 0.1:
@@ -252,6 +266,9 @@ class TurretController:
         self.positions_at = 0.0
         self.command = (0, 10000)
         self.command_auto = False  # suivi automatique de l'ESP32 demandé avec la dernière commande
+        self.command_homing = False  # retour en position initiale envoyé avec la dernière commande
+        self.homing = False  # retour en position initiale (0° / 0°) en cours, en mode manuel
+        self.homing_since = 0.0
 
         self.enabled = port_setting != "off" and esp32 is not None
         if esp32 is None:
@@ -273,6 +290,7 @@ class TurretController:
                 raise ApiError("Turret not connected")
             previous, self.mode = self.mode, mode
             self.manual_keys = 0
+            self.homing = False
             self.target_frame = None
             self.auto_confirmed = False
         self.wake.set()
@@ -284,6 +302,7 @@ class TurretController:
             self.mode, self.manual_keys = "stop", 0
             self.target_frame = None
             self.auto_confirmed = False
+            self.homing = False
         self.wake.set()
         self.log("Turret: EMERGENCY STOP")
 
@@ -294,6 +313,8 @@ class TurretController:
             if self.mode != "manual":
                 return  # touches ignorées hors du mode manuel
             self.manual_keys, self.manual_keys_at = keys, time.monotonic()
+            if keys:
+                self.homing = False  # une flèche reprend la main sur le retour en position initiale
         self.wake.set()
 
     def update_settings(self, request: dict) -> None:
@@ -319,8 +340,22 @@ class TurretController:
             if not self.ready or self.stopping.is_set():
                 raise ApiError("Turret not connected")
             self.zero_requested = True
+            self.homing = False
         self.wake.set()
         self.log("Turret: current position set as 0° / 0°")
+
+    def go_home(self) -> None:
+        """Ramène la tourelle en position initiale (0° horizontal, horizon), en passant en manuel."""
+        with self.lock:
+            if not self.ready or self.stopping.is_set():
+                raise ApiError("Turret not connected")
+            previous, self.mode = self.mode, "manual"
+            self.manual_keys, self.target_frame, self.auto_confirmed = 0, None, False
+            self.homing, self.homing_since = True, time.monotonic()
+        self.wake.set()
+        if previous != "manual":
+            self.log("Turret mode: manual")
+        self.log("Turret: returning to initial position (0° / 0°)")
 
     # ------------------------------------------------------------------ cible venant de la détection
     def on_target(self, target: Optional[dict]) -> None:
@@ -367,19 +402,28 @@ class TurretController:
                                 raise OSError("ESP32 position reports timed out")
                         elif now - self.opened_at >= CONNECT_TIMEOUT_S:
                             raise OSError("no G1 stop confirmation (check port and flash the matching firmware)")
+                        home_abandoned = self.homing and now - self.homing_since > HOME_TIMEOUT_S
+                        if home_abandoned:
+                            self.homing = False
                         command = self._command_locked(now)
                         auto = self.mode == "auto"
-                        changed, self.command = command != self.command or auto != self.command_auto, command
-                        self.command_auto = auto
+                        homing = self.homing
+                        changed = command != self.command or auto != self.command_auto or homing != self.command_homing
+                        self.command, self.command_auto, self.command_homing = command, auto, homing
                         zero, self.zero_requested = self.zero_requested, False
                         target_frame, self.target_frame = self.target_frame, None
                         if now - self.target_at > TARGET_STALE_S:
                             target_frame = None
+                    if home_abandoned:
+                        self.log("Turret: initial position not reached in 30 s, return abandoned")
                     if zero:
                         self.link.write(ZERO_POSITION_FRAME)
                     if changed or now >= next_send_at:
                         self.link.write(esp32.build_auto_tracking_frame(auto))
-                        self.link.write(esp32.build_speed_command_frame(*command))
+                        if homing:  # renvoyée à chaque battement, sinon l'ESP32 abandonne le déplacement
+                            self.link.write(esp32.build_goto_frame(0, 0, MANUAL_SPEEDS_US[self.manual_speed]))
+                        else:
+                            self.link.write(esp32.build_speed_command_frame(*command))
                         if not auto:
                             self.stop_sent = True
                         next_send_at = time.monotonic() + HEARTBEAT_S
@@ -409,6 +453,9 @@ class TurretController:
                 message = f"Turret connected: {self.link.path} (mode stop, firmware G1 confirmed)"
             if self.mode == "auto" and positions[2] != "D":
                 self.auto_confirmed = True
+            if self.homing and positions[0] == 0 and positions[1] == 0:
+                self.homing = False
+                message = "Turret: initial position reached (0° / 0°)"
         if message:
             self.log(message)
         return restarted or auto_stopped
@@ -418,6 +465,7 @@ class TurretController:
         self.target_frame, self.zero_requested = None, False
         self.command = (0, esp32.SLOWEST_STEP_DELAY_US)
         self.command_auto = self.auto_confirmed = False
+        self.homing = self.command_homing = False
 
     def _command_locked(self, now: float) -> tuple[int, int]:
         """(touches, délai de demi-pas) à envoyer à l'ESP32 pour le mode courant.
@@ -518,6 +566,8 @@ class TurretController:
             direction = lambda yaw, pitch: None if yaw is None or pitch is None else {"yaw_deg": yaw, "pitch_deg": pitch}
             if self.mode == "auto":
                 label = esp32.describe_tracking_state(tracking) if positions is not None else "suivi ESP32"
+            elif self.homing:
+                label, degrees_per_step = "retour en position initiale", 0
             else:
                 label = esp32.describe_motor_command(keys, delay_us) if esp32 else "—"
             return {
@@ -526,6 +576,7 @@ class TurretController:
                 "port": self.link.path if self.link is not None else None,
                 "error": self.error,
                 "mode": self.mode,
+                "homing": self.homing,
                 "manual_speed": self.manual_speed,
                 "invert_horizontal": self.invert_horizontal,
                 "invert_vertical": self.invert_vertical,

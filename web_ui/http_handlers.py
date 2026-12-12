@@ -14,6 +14,7 @@
     POST /api/turret/keys   mode manuel : touches enfoncées {"keys": 0..15}, à confirmer toutes les 0,1 s
     POST /api/turret/settings  {"invert_horizontal", "invert_vertical", "manual_speed"}
     POST /api/turret/zero   la position actuelle devient 0° / 0°
+    POST /api/turret/home   retour en position initiale (0° / 0°), en mode manuel
 """
 
 import json
@@ -166,6 +167,8 @@ class WebRequestHandler(BaseHTTPRequestHandler):
                 self.turret.update_settings(request)
             elif url.path == "/api/turret/zero":
                 self.turret.zero_here()
+            elif url.path == "/api/turret/home":
+                self.turret.go_home()
             else:
                 return self._send_json({"error": "not found"}, 404)
             self._send_json({"ok": True})

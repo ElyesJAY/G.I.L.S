@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="fr">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Commande des moteurs</title>
+<style>
+  :root { color-scheme: light dark; font-family: system-ui, sans-serif;
+          --target: #e5484d; --current: #3b82f6;
+          --sky: color-mix(in srgb, #3b82f6 7%, transparent); }
+  main { max-width: calc(600px + 2rem); margin: 6vh auto 0; padding: 0 1rem; box-sizing: border-box; }
+  dl { display: grid; grid-template-columns: max-content 1fr; gap: 1rem; }
+  dd { margin: 0; }
+  .position { display: flex; justify-content: space-between; gap: 1rem; }
+  output { font-variant-numeric: tabular-nums; }
+  kbd { display: inline-block; min-width: 1.3em; padding: .1em .25em;
+        border: 1px solid currentColor; border-radius: .25rem; text-align: center; }
+  summary { cursor: pointer; }
+  form { display: grid; justify-items: start; gap: .65rem; margin-top: .8rem; }
+
+  #dome { display: block; width: 100%; max-width: 600px; touch-action: manipulation; }
+  #dome * { vector-effect: non-scaling-stroke; }
+  #dome [hidden] { display: none; }
+  #dome-shape { fill: var(--sky); stroke: currentColor; stroke-opacity: .6; }
+  #click-area { fill: transparent; cursor: crosshair; }
+  .grid-line { stroke: currentColor; stroke-opacity: .15; pointer-events: none; }
+  .grid-line.zero { stroke-opacity: .4; }
+  .grid-label { fill: currentColor; fill-opacity: .55; font-size: 12px; pointer-events: none; }
+  #target-marker line { stroke: var(--target); stroke-width: 2; }
+  #current-marker { fill: var(--current); }
+  #target-marker, #current-marker { pointer-events: none; }
+  .readout { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .5rem 1rem; margin: .5rem 0 1rem; }
+  .legend-target { color: var(--target); }
+  .legend-current { color: var(--current); }
+</style>
+<main>
+  <h1>Commande des moteurs</h1>
+  <dl>
+    <dt><kbd>↑</kbd> <kbd>↓</kbd></dt>
+    <dd class="position">Pitch, moteur 25 / 26 <span><output id="position-vertical" aria-label="Pitch, moteur 25 / 26" aria-live="off">…</output></span></dd>
+    <dt><kbd>→</kbd> <kbd>←</kbd></dt>
+    <dd class="position">Yaw, moteur 27 / 14 <span><output id="position-horizontal" aria-label="Yaw, moteur 27 / 14" aria-live="off">…</output></span></dd>
+  </dl>
+
+  <!-- Half dome unrolled as a panorama: x = yaw (-360° left, +360° right),
+       y = pitch (horizon at the bottom, zenith at the top). -->
+  <svg id="dome" viewBox="0 0 600 270" role="img"
+       aria-label="Demi-dôme : cliquer pour orienter la caméra dans cette direction">
+    <path id="dome-shape"/>
+    <g id="dome-grid"></g>
+    <circle id="current-marker" r="6" hidden/>
+    <g id="target-marker" hidden>
+      <line x1="-7" y1="-7" x2="7" y2="7"/>
+      <line x1="-7" y1="7" x2="7" y2="-7"/>
+    </g>
+    <rect id="click-area"/>
+  </svg>
+  <p class="readout">
+    <span>Curseur : <output id="cursor-coords">–</output></span>
+    <span class="legend-target">✕ Cible : <output id="target-coords">–</output></span>
+    <span class="legend-current">● Caméra</span>
+  </p>
+  <p><kbd>Échap</kbd> arrête le déplacement. Une flèche reprend la main au clavier.</p>
+
+  <details id="debug-panel">
+    <summary>Debug</summary>
+    <form id="debug-form">
+      <label>Délai à l’état haut et à l’état bas (µs)
+        <input id="step-delay" type="number" min="100" max="10000" step="1" value="1000" required>
+      </label>
+      <label><input id="invert-vertical" type="checkbox"> Inverser ↑ / ↓</label>
+      <label><input id="invert-horizontal" type="checkbox"> Inverser → / ←</label>
+      <button type="submit">Appliquer</button>
+    </form>
+  </details>
+  <p id="status" role="status"></p>
+</main>
+<script>
+  // Must match PAN_TURN_CCW_STEPS, PAN_TURN_CW_STEPS and TILT_MAX_STEPS in src/main.cpp.
+  const PAN_TURN_CCW_STEPS = -1680; // -360°
+  const PAN_TURN_CW_STEPS = 1680;   // +360°
+  const TILT_MAX_STEPS = 165;       // 90°
+
+  // Panorama area in SVG units.
+  const LEFT = 30, RIGHT = 570, TOP = 20, BOTTOM = 230, CORNER = 40;
+  const CENTER_X = (LEFT + RIGHT) / 2;
+  const HALF_WIDTH = (RIGHT - LEFT) / 2;
+  const SVG_NS = "http://www.w3.org/2000/svg";
+
+  const arrowBits = { ArrowUp: 1, ArrowDown: 2, ArrowRight: 4, ArrowLeft: 8 };
+  const statusLine = document.getElementById("status");
+  const debugPanel = document.getElementById("debug-panel");
+  const delayInput = document.getElementById("step-delay");
+  const invertVertical = document.getElementById("invert-vertical");
+  const invertHorizontal = document.getElementById("invert-horizontal");
+  const positionOutputs = ["position-vertical", "position-horizontal"].map(id => document.getElementById(id));
+  const dome = document.getElementById("dome");
+  const clickArea = document.getElementById("click-area");
+  const targetMarker = document.getElementById("target-marker");
+  const currentMarker = document.getElementById("current-marker");
+  const cursorCoords = document.getElementById("cursor-coords");
+  const targetCoords = document.getElementById("target-coords");
+  let stepDelayUs = delayInput.valueAsNumber;
+  let heldKeys = 0;
+  let gotoTarget = null; // { pitch, yaw } in steps, while a click move is active.
+  let sending = false;
+  let pending = false;
+
+  const clamp = (value, low, high) => Math.max(low, Math.min(high, value));
+  // Each side of 0 has its own steps per turn.
+  const yawSteps = fraction => Math.round(fraction * (fraction < 0 ? -PAN_TURN_CCW_STEPS : PAN_TURN_CW_STEPS));
+  const yawFraction = steps => steps / (steps < 0 ? -PAN_TURN_CCW_STEPS : PAN_TURN_CW_STEPS);
+  const yawDegrees = steps => Math.round(yawFraction(steps) * 360);
+  const pitchDegrees = steps => Math.round(steps / TILT_MAX_STEPS * 90);
+  const describe = (pitch, yaw) => `yaw ${yawDegrees(yaw)}° (${yaw}), pitch ${pitchDegrees(pitch)}° (${pitch})`;
+
+  // SVG coordinates for a camera orientation.
+  const domePoint = (pitch, yaw) => ({
+    x: CENTER_X + yawFraction(yaw) * HALF_WIDTH,
+    y: BOTTOM - pitch / TILT_MAX_STEPS * (BOTTOM - TOP),
+  });
+
+  function svgElement(name, attributes, parent) {
+    const element = document.createElementNS(SVG_NS, name);
+    for (const [key, value] of Object.entries(attributes)) element.setAttribute(key, value);
+    parent.appendChild(element);
+    return element;
+  }
+
+  function drawDome() {
+    document.getElementById("dome-shape").setAttribute("d",
+      `M ${LEFT} ${BOTTOM} V ${TOP + CORNER} A ${CORNER} ${CORNER} 0 0 1 ${LEFT + CORNER} ${TOP}
+       H ${RIGHT - CORNER} A ${CORNER} ${CORNER} 0 0 1 ${RIGHT} ${TOP + CORNER} V ${BOTTOM} Z`);
+    for (const [key, value] of Object.entries({ x: LEFT, y: TOP, width: RIGHT - LEFT, height: BOTTOM - TOP })) {
+      clickArea.setAttribute(key, value);
+    }
+
+    const grid = document.getElementById("dome-grid");
+    for (let degrees = -360; degrees <= 360; degrees += 90) {
+      const x = CENTER_X + degrees / 360 * HALF_WIDTH;
+      const inner = Math.abs(degrees) !== 360;
+      if (inner) svgElement("line", { x1: x, y1: TOP, x2: x, y2: BOTTOM, class: degrees ? "grid-line" : "grid-line zero" }, grid);
+      svgElement("text", { x, y: BOTTOM + 18, "text-anchor": "middle", class: "grid-label" }, grid).textContent = `${degrees}°`;
+    }
+    for (const degrees of [30, 60]) {
+      const y = BOTTOM - degrees / 90 * (BOTTOM - TOP);
+      svgElement("line", { x1: LEFT, y1: y, x2: RIGHT, y2: y, class: "grid-line" }, grid);
+    }
+    for (const degrees of [0, 30, 60, 90]) {
+      const y = BOTTOM - degrees / 90 * (BOTTOM - TOP);
+      svgElement("text", { x: LEFT - 4, y: y + 4, "text-anchor": "end", class: "grid-label" }, grid).textContent = `${degrees}°`;
+    }
+    svgElement("text", { x: CENTER_X, y: BOTTOM + 34, "text-anchor": "middle", class: "grid-label" }, grid).textContent = "horizon";
+  }
+  drawDome();
+
+  async function refreshPositions() {
+    let positions = null;
+    try {
+      const response = await fetch("/position", { cache: "no-store" });
+      if (response.ok) positions = await response.json();
+    } catch {
+      // Resume polling when the server is available again.
+    }
+    positionOutputs[0].textContent = positions === null ? "…" : `${pitchDegrees(positions[0])}° (${positions[0]} pas)`;
+    positionOutputs[1].textContent = positions === null ? "…" : `${yawDegrees(positions[1])}° (${positions[1]} pas)`;
+    currentMarker.hidden = positions === null;
+    if (positions !== null) {
+      const point = domePoint(positions[0], positions[1]);
+      currentMarker.setAttribute("cx", point.x);
+      currentMarker.setAttribute("cy", point.y);
+    }
+    setTimeout(refreshPositions, 100);
+  }
+  refreshPositions();
+
+  function commandPath() {
+    if (gotoTarget !== null) return `/goto/${gotoTarget.pitch}/${gotoTarget.yaw}/${stepDelayUs}`;
+    return `/keys/${heldKeys.toString(16)}/${stepDelayUs}`;
+  }
+
+  async function sendState() {
+    pending = true;
+    if (sending) return;
+
+    sending = true;
+    try {
+      while (pending) {
+        pending = false;
+        const response = await fetch(commandPath(), { method: "POST", keepalive: true });
+        if (!response.ok) throw new Error("Serial command failed");
+        statusLine.textContent = "";
+      }
+    } catch {
+      heldKeys = 0;
+      setGotoTarget(null);
+      pending = false;
+      statusLine.textContent = "Liaison série interrompue.";
+    } finally {
+      sending = false;
+    }
+  }
+
+  function setGotoTarget(target) {
+    gotoTarget = target;
+    targetMarker.hidden = target === null;
+    targetCoords.textContent = target === null ? "–" : describe(target.pitch, target.yaw);
+    if (target !== null) {
+      const point = domePoint(target.pitch, target.yaw);
+      targetMarker.setAttribute("transform", `translate(${point.x} ${point.y})`);
+    }
+  }
+
+  // Camera orientation under the pointer. The ends (±360°) are the same direction
+  // as 0 and reset the counter, so targets stop one step short of them.
+  function orientationAt(event) {
+    const box = dome.getBoundingClientRect();
+    const scale = 600 / box.width;
+    const x = (event.clientX - box.left) * scale;
+    const y = (event.clientY - box.top) * scale;
+    const fraction = clamp((x - CENTER_X) / HALF_WIDTH, -1, 1);
+    return {
+      pitch: clamp(Math.round((BOTTOM - y) / (BOTTOM - TOP) * TILT_MAX_STEPS), 0, TILT_MAX_STEPS),
+      yaw: clamp(yawSteps(fraction), PAN_TURN_CCW_STEPS + 1, PAN_TURN_CW_STEPS - 1),
+    };
+  }
+
+  clickArea.addEventListener("click", event => {
+    heldKeys = 0;
+    setGotoTarget(orientationAt(event));
+    sendState();
+  });
+  clickArea.addEventListener("pointermove", event => {
+    const { pitch, yaw } = orientationAt(event);
+    cursorCoords.textContent = describe(pitch, yaw);
+  });
+  clickArea.addEventListener("pointerleave", () => {
+    cursorCoords.textContent = "–";
+  });
+
+  function updateKey(event, pressed) {
+    if (event.key === "Escape") {
+      releaseKeys();
+      return;
+    }
+    const bit = arrowBits[event.key];
+    if (bit === undefined || debugPanel.contains(document.activeElement)) return;
+    event.preventDefault();
+    if (event.repeat) return;
+
+    const nextKeys = pressed ? heldKeys | bit : heldKeys & ~bit;
+    if (nextKeys !== heldKeys || gotoTarget !== null) {
+      heldKeys = nextKeys;
+      setGotoTarget(null);
+      sendState();
+    }
+  }
+
+  debugPanel.addEventListener("focusin", releaseKeys);
+  document.getElementById("debug-form").addEventListener("submit", event => {
+    event.preventDefault();
+    stepDelayUs = delayInput.valueAsNumber;
+    arrowBits.ArrowUp = invertVertical.checked ? 2 : 1;
+    arrowBits.ArrowDown = invertVertical.checked ? 1 : 2;
+    arrowBits.ArrowRight = invertHorizontal.checked ? 8 : 4;
+    arrowBits.ArrowLeft = invertHorizontal.checked ? 4 : 8;
+    heldKeys = 0;
+    setGotoTarget(null);
+    document.activeElement.blur();
+    sendState();
+  });
+
+  function releaseKeys() {
+    if (heldKeys !== 0 || gotoTarget !== null) {
+      heldKeys = 0;
+      setGotoTarget(null);
+      sendState();
+    }
+  }
+
+  window.addEventListener("keydown", event => updateKey(event, true));
+  window.addEventListener("keyup", event => updateKey(event, false));
+  window.addEventListener("blur", releaseKeys);
+  window.addEventListener("pagehide", releaseKeys);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) releaseKeys();
+  });
+
+  // Heartbeat: the ESP32 stops any key or click move after 250 ms without a frame.
+  setInterval(() => {
+    if (heldKeys === 0 && gotoTarget === null) return;
+    if (document.hasFocus()) sendState();
+    else releaseKeys();
+  }, 50);
+</script>
+</html>

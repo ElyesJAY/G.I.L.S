@@ -8,6 +8,7 @@ de vue (latence compensée), la filtre (Kalman), anticipe et pilote les moteurs.
 Trames envoyées (0xFF, un en-tête, puis des octets de 7 bits) :
   0xFF 0xB0|touches d1 d2     touches maintenues + demi-période du signal de pas (µs, 2 x 7 bits)
   0xFF 0xC0                   zéro ici : la position actuelle devient horizon / horizontal 0
+  0xFF 0xD0 p1 p2 p3 y1 y2 y3 d1 d2   aller à (vertical, horizontal) en pas (21 bits chacun), demi-période
   0xFF 0xE0 / 0xFF 0xE1       suivi automatique de l'ESP32 coupé / actif
   0xFF 0xF0 x1 x2 y1 y2       cible : centre de la boîte, 0..16383 depuis le coin haut gauche (14 bits)
   0xFF 0xF1                   aucune cible dans l'image
@@ -76,6 +77,17 @@ def build_speed_command_frame(keys: int, delay_us: int) -> bytes:
     """Touches maintenues (bits KEY_*) et demi-période du signal de pas en µs (petit = rapide)."""
     delay_us = max(FASTEST_STEP_DELAY_US, min(SLOWEST_STEP_DELAY_US, int(delay_us)))
     return bytes((0xFF, 0xB0 | (keys & 0x0F), delay_us >> 7, delay_us & 0x7F))
+
+
+def build_goto_frame(pitch_steps: int, yaw_steps: int, delay_us: int) -> bytes:
+    """Aller à une position absolue (pas d'axe), chaque axe vers sa cible. Comme les touches, la
+    trame doit être renvoyée avant 0,25 s, sinon l'ESP32 abandonne le déplacement."""
+    def position(value: int) -> tuple[int, int, int]:
+        value = int(value) & 0x1FFFFF  # 21 bits, complément à deux
+        return value >> 14, (value >> 7) & 0x7F, value & 0x7F
+
+    delay_us = max(FASTEST_STEP_DELAY_US, min(SLOWEST_STEP_DELAY_US, int(delay_us)))
+    return bytes((0xFF, 0xD0, *position(pitch_steps), *position(yaw_steps), delay_us >> 7, delay_us & 0x7F))
 
 
 def build_auto_tracking_frame(enabled: bool) -> bytes:

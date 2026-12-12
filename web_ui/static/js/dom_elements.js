@@ -18,7 +18,9 @@ export const turretPanel = {
   link: find("#t-link"), estop: find("#t-estop"), modes: [...document.querySelectorAll("#t-modes [data-mode]")],
   radar: find("#radar"), yaw: find("#t-yaw"), pitch: find("#t-pitch"), target: find("#t-target"), command: find("#t-cmd"),
   manual: find("#t-manual"), padButtons: [...document.querySelectorAll("#t-manual [data-key]")], speed: find("#t-speed"),
-  invertH: find("#t-inv-h"), invertV: find("#t-inv-v"), zero: find("#t-zero"),
+  invertH: find("#t-inv-h"), invertV: find("#t-inv-v"), zero: find("#t-zero"), home: find("#t-home"),
+  tabs: [...document.querySelectorAll("#t-tabs [data-tab]")], statusPage: find("#t-page-status"),
+  manualNote: find("#t-manual-note"), padPosition: find("#t-pad-pos"),
 };
 
 // Panneau "RUN" (état de la pipeline)

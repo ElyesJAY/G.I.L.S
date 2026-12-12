@@ -1,4 +1,5 @@
-// Panneau TOURELLE : arrêt d'urgence, modes (ARRÊT / MANUEL / SUIVI AUTO), commande manuelle, angles.
+// Panneau TOURELLE : arrêt d'urgence, modes (ARRÊT / MANUEL / SUIVI AUTO), onglets « État » et
+// « Commande manuelle », retour en position initiale, angles.
 // Le serveur (web_ui/turret_controller.py) pilote l'ESP32 ; ici on n'envoie que des intentions.
 import { callApi } from "./api_client.js";
 import { turretPanel as t } from "./dom_elements.js";
@@ -11,6 +12,7 @@ let keyboardKeys = 0;
 let padKeys = 0;
 let sending = false;
 let pending = false;
+let activeTab = null; // onglet affiché : "status" ou "manual" (au chargement : selon le mode)
 
 const showError = (error) => { state.localError = error.message; };
 const heldKeys = () => keyboardKeys | padKeys;
@@ -67,8 +69,24 @@ function emergencyStop() {
 
 function setMode(mode) {
   keyboardKeys = padKeys = 0;
+  if (mode === "manual") activeTab = "manual"; // MANUEL ouvre l'onglet des flèches
   callApi("/api/turret/mode", { mode })
     .then(() => { if (state.turret) state.turret.mode = mode; renderTurretPanel(); })
+    .catch(showError);
+}
+
+function showTab(tab) {
+  activeTab = tab;
+  // L'onglet « Commande manuelle » passe la tourelle en manuel (le suivi auto s'arrête).
+  if (tab === "manual" && state.turret?.connected && state.turret.mode !== "manual") setMode("manual");
+  renderTurretPanel();
+}
+
+function goHome() {
+  keyboardKeys = padKeys = 0;
+  activeTab = "manual";
+  callApi("/api/turret/home", {})
+    .then(() => { if (state.turret) Object.assign(state.turret, { mode: "manual", homing: true }); renderTurretPanel(); })
     .catch(showError);
 }
 
@@ -81,6 +99,8 @@ export function setupTurretPanel() {
   t.estop.onclick = emergencyStop;
   for (const button of t.modes) button.onclick = () => setMode(button.dataset.mode);
   t.zero.onclick = () => callApi("/api/turret/zero", {}).catch(showError);
+  t.home.onclick = goHome;
+  for (const tab of t.tabs) tab.onclick = () => showTab(tab.dataset.tab);
   t.invertH.onchange = () => pushSettings({ invert_horizontal: t.invertH.checked });
   t.invertV.onchange = () => pushSettings({ invert_vertical: t.invertV.checked });
   t.speed.onchange = () => { pushSettings({ manual_speed: t.speed.value }); t.speed.blur(); };
@@ -145,8 +165,18 @@ export function renderTurretPanel() {
     button.classList.toggle("active", connected && turret.mode === button.dataset.mode);
     button.disabled = !connected;
   }
-  t.manual.hidden = !(connected && turret.mode === "manual");
-  t.zero.disabled = !connected;
+  const manual = connected && turret.mode === "manual";
+  if (activeTab === null && turret?.connected) activeTab = manual ? "manual" : "status";
+  for (const tab of t.tabs) tab.classList.toggle("active", tab.dataset.tab === activeTab);
+  t.statusPage.hidden = activeTab === "manual";
+  t.manual.hidden = activeTab !== "manual";
+  for (const button of t.padButtons) button.disabled = !manual;
+  t.manualNote.className = `manual-note ${manual ? (turret.homing ? "busy" : "ok") : "off"}`;
+  t.manualNote.textContent = !connected ? "Tourelle non connectée."
+    : !manual ? "Flèches inactives : passer en MANUEL pour piloter."
+    : turret.homing ? "Retour en position initiale… une flèche l'interrompt."
+    : "Mode manuel : maintenir une flèche pour bouger.";
+  t.zero.disabled = t.home.disabled = !connected;
   for (const input of [t.invertH, t.invertV, t.speed]) input.disabled = !connected;
   if (turret && document.activeElement !== t.speed) t.speed.value = turret.manual_speed;
   if (turret) { t.invertH.checked = turret.invert_horizontal; t.invertV.checked = turret.invert_vertical; }
@@ -154,6 +184,7 @@ export function renderTurretPanel() {
   const positions = connected ? turret.positions : null;
   t.yaw.textContent = positions ? `${signed(positions.yaw_deg)}°  ·  ${positions.yaw} pas` : "—";
   t.pitch.textContent = positions ? `${positions.pitch_deg.toFixed(0)}°  ·  ${positions.pitch} pas` : "—";
+  t.padPosition.textContent = positions ? `H ${signed(positions.yaw_deg)}°\nV ${positions.pitch_deg.toFixed(0)}°` : "—";
 
   const { telemetry } = state;
   const target = state.run.state === "running" && telemetry?.age_ms < 1500 ? telemetry.target : null;

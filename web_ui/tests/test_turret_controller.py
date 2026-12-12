@@ -15,6 +15,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import turret_controller as turret
+esp32 = turret.esp32
 from http_handlers import WebRequestHandler
 from request_validation import ApiError
 
@@ -143,6 +144,31 @@ class ControllerTests(unittest.TestCase):
         link.reports = True
         self.wait_for(lambda: controller.status()["connected"])
         self.assertEqual(controller.status()["tracking"], "D")
+
+    def test_home_goes_to_zero_and_a_key_interrupts_it(self):
+        controller, link = self.start_controller()
+        self.wait_for(lambda: controller.status()["connected"])
+        with self.assertRaises(ApiError):
+            turret.TurretController("off", lambda line: None).go_home()  # jamais sans tourelle connectée
+        link.pitch, link.yaw = 300.0, -900.0
+        controller.set_mode("auto")
+        controller.go_home()
+        self.assertEqual(controller.status()["mode"], "manual")  # le retour coupe le suivi auto
+        self.assertEqual(controller.status()["command"]["label"], "retour en position initiale")
+        goto = esp32.build_goto_frame(0, 0, turret.MANUAL_SPEEDS_US["normal"])
+        self.wait_for(lambda: any(frame == goto for _, frame in link.writes))
+        self.wait_for(lambda: not controller.status()["homing"], timeout=5)
+        self.assertEqual((round(link.pitch), round(link.yaw)), (0, 0))
+
+        link.pitch = 200.0
+        controller.go_home()
+        controller.set_manual_keys(esp32.KEY_UP)  # une flèche reprend la main
+        self.assertFalse(controller.status()["homing"])
+
+    def test_goto_frame_encodes_negative_positions(self):
+        frame = esp32.build_goto_frame(-5, -12000, 1500)
+        self.assertEqual(frame, bytes((0xFF, 0xD0, 0x7F, 0x7F, 0x7B, 0x7F, 0x22, 0x20, 0x0B, 0x5C)))
+        self.assertTrue(all(byte <= 0x7F for byte in frame[2:]))
 
     def test_silent_port_is_closed(self):
         with mock.patch.object(turret, "CONNECT_TIMEOUT_S", .08):
