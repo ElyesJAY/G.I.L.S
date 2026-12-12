@@ -31,3 +31,6 @@ models/*
 # ESP32 firmware (Gilles/): build outputs only
 Gilles/.pio/
 Gilles/build/
+
+# Résultats de Gilles/mesure_vibration.py
+vibration_*/
