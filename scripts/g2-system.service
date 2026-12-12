@@ -1,0 +1,17 @@
+[Unit]
+Description=G2 System hotspot and web interface
+After=NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+Type=simple
+User=flash
+Group=flash
+WorkingDirectory=/home/flash/HACKATON
+ExecStart=/home/flash/HACKATON/scripts/start_jetson.sh
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

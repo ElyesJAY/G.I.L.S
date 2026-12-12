@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>G2 System</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand-lockup" href="/" title="G2 System">
+      <img class="brand-logo-img" src="/assets/g2-system-logo.png" width="153" height="30" alt="G2 System">
+    </a>
+    <span class="topbar-sep"></span>
+    <span class="crumb">ANTI-UAV</span>
+    <span class="spacer"></span>
+    <span class="chip" id="conn"><i class="dot"></i><b>OFFLINE</b></span>
+  </header>
+
+  <main class="layout">
+    <!-- ================= LEFT: configuration ================= -->
+    <section class="panel left">
+      <div class="left-scroll">
+        <h1>Pipeline</h1>
+        <p class="lede">Run detection and watch the same annotated stream that drives the turret.</p>
+
+        <label class="field">
+          <span class="lbl">Model</span>
+          <select id="model"><option value="">No model</option></select>
+        </label>
+
+        <label class="field">
+          <span class="lbl">Source</span>
+          <select id="source"><option value="">Choose a source</option></select>
+        </label>
+
+        <label class="field">
+          <span class="lbl">Resolution</span>
+          <select id="mode"><option value="1920x1080@30">1920×1080 · 30 fps</option></select>
+        </label>
+
+        <div class="row2">
+          <label class="field">
+            <span class="lbl">Decoder</span>
+            <select id="decoder">
+              <option value="nvv4l2">NVDEC (hardware)</option>
+              <option value="nvjpeg">nvjpeg</option>
+              <option value="sw">CPU (fallback)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span class="lbl">Tracker</span>
+            <select id="track">
+              <option value="0">Off</option>
+              <option value="1">NvDCF</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="row2">
+          <label class="field">
+            <span class="lbl">Threshold</span>
+            <input id="conf" type="number" min="0.05" max="0.95" step="0.05" value="0.35">
+          </label>
+          <label class="field">
+            <span class="lbl">NMS IoU</span>
+            <input id="nms" type="number" min="0.1" max="0.9" step="0.05" value="0.45">
+          </label>
+        </div>
+
+        <div class="group-title">Turret output (UDP)</div>
+        <div class="row2 wide-left">
+          <label class="field">
+            <span class="lbl">Host</span>
+            <input id="thost" type="text" placeholder="disabled" autocomplete="off" spellcheck="false">
+          </label>
+          <label class="field">
+            <span class="lbl">Port</span>
+            <input id="tport" type="number" min="1" max="65535" value="5005">
+          </label>
+        </div>
+        <p class="hint">One JSON per frame: target, normalized error <code>ex</code> / <code>ey</code>. Editable while running.</p>
+      </div>
+
+      <div class="left-foot">
+        <button id="btn-preview" class="btn wide" type="button">View stream</button>
+        <div class="row2">
+          <button id="btn-start" class="btn primary" type="button">Start</button>
+          <button id="btn-stop" class="btn" type="button">Stop</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= CENTER: viewer ================= -->
+    <section class="panel viewer">
+      <div class="stage" id="stage">
+        <canvas id="feed"></canvas>
+        <canvas id="overlay"></canvas>
+        <div class="empty" id="empty">
+          <div class="empty-title" id="empty-title">No live stream</div>
+          <div class="empty-sub" id="empty-sub">View stream shows the camera before starting the pipeline.</div>
+          <div class="empty-url" id="empty-url">—</div>
+        </div>
+        <div class="hud" id="hud" hidden>
+          <span id="hud-n">0 targets</span>
+        </div>
+        <div class="track-banner" id="track-banner" hidden>
+          <i class="dot"></i><b id="track-state">—</b><span id="track-detail"></span>
+        </div>
+      </div>
+      <footer class="viewer-foot">
+        <span class="mono-tag">MJPEG</span>
+        <label class="toggle"><input id="reticle" type="checkbox" checked><span>Reticle</span></label>
+        <span class="spacer"></span>
+        <span id="foot-right" class="mono-tag">—</span>
+      </footer>
+    </section>
+
+    <!-- ================= RIGHT: run / telemetry ================= -->
+    <section class="panel right">
+      <h2 class="turret-head">TOURELLE <span class="turret-link" id="t-link"><i class="dot"></i><span>—</span></span></h2>
+      <button id="t-estop" class="btn estop" type="button">ARRÊT D'URGENCE <kbd>Échap</kbd></button>
+      <div class="seg" id="t-modes">
+        <button class="btn" type="button" data-mode="stop">ARRÊT</button>
+        <button class="btn" type="button" data-mode="manual">MANUEL</button>
+        <button class="btn" type="button" data-mode="auto">SUIVI AUTO</button>
+      </div>
+      <div class="target">
+        <canvas id="radar" title="Vue de dessus : direction de la tourelle, champ de la caméra et cible"></canvas>
+        <dl class="kv tight">
+          <dt>Horizontal</dt> <dd id="t-yaw">—</dd>
+          <dt>Vertical</dt>   <dd id="t-pitch">—</dd>
+          <dt>Cible</dt>      <dd id="t-target">—</dd>
+          <dt>Commande</dt>   <dd id="t-cmd">—</dd>
+        </dl>
+      </div>
+      <div class="manual" id="t-manual" hidden>
+        <div class="pad">
+          <button class="btn" type="button" data-key="1" style="grid-area: up">▲</button>
+          <button class="btn" type="button" data-key="8" style="grid-area: left">◀</button>
+          <button class="btn" type="button" data-key="4" style="grid-area: right">▶</button>
+          <button class="btn" type="button" data-key="2" style="grid-area: down">▼</button>
+        </div>
+        <label class="field">
+          <span class="lbl">Vitesse</span>
+          <select id="t-speed">
+            <option value="slow">Lente</option>
+            <option value="normal">Normale</option>
+            <option value="fast">Rapide</option>
+          </select>
+          <span class="hint">Flèches du clavier ou boutons (maintenir).</span>
+        </label>
+      </div>
+      <div class="turret-opts">
+        <label class="toggle"><input id="t-inv-h" type="checkbox"><span>Inverser H</span></label>
+        <label class="toggle"><input id="t-inv-v" type="checkbox"><span>Inverser V</span></label>
+        <span class="spacer"></span>
+        <button id="t-zero" class="btn small" type="button" title="La position actuelle devient 0° / 0°">Zéro ici</button>
+      </div>
+
+      <h2 class="sec">RUN</h2>
+      <dl class="kv">
+        <dt>Status</dt>     <dd id="r-state"><i class="dot"></i><span>—</span></dd>
+        <dt>Pipeline</dt>   <dd id="r-pipeline">—</dd>
+        <dt>Request</dt>    <dd id="r-request">—</dd>
+        <dt>Process</dt>    <dd id="r-worker">—</dd>
+        <dt>Started</dt>    <dd id="r-started">—</dd>
+        <dt>Updated</dt>    <dd id="r-updated">—</dd>
+        <dt>Output</dt>     <dd id="r-output">—</dd>
+        <dt>Turret</dt>     <dd id="r-turret">—</dd>
+        <dt>Error</dt>      <dd id="r-error" class="err">—</dd>
+      </dl>
+
+      <h2 class="sec">STREAM</h2>
+      <dl class="kv tight">
+        <dt>FPS</dt>          <dd id="s-fps">—</dd>
+        <dt>Interval</dt>     <dd id="s-ms">—</dd>
+        <dt>Detections</dt>   <dd id="s-n">—</dd>
+        <dt>Frames</dt>       <dd id="s-frames">—</dd>
+      </dl>
+      <canvas id="fpschart" class="chart" height="40"></canvas>
+
+      <div class="log" id="log"><div class="log-line muted">Waiting for the daemon.</div></div>
+    </section>
+  </main>
+
+  <script type="module" src="/js/main.js"></script>
+</body>
+</html>

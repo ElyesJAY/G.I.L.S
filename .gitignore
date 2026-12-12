@@ -1,0 +1,32 @@
+# macOS / Python
+.DS_Store
+__pycache__/
+*.py[cod]
+*.so
+.venv/
+venv/
+.idea/
+.vscode/
+
+# Secrets
+.env
+.env.*
+*.pem
+*.key
+credentials.json
+credentials/
+secrets/
+
+# Training images — not published
+datasets/
+
+# Model weights — not published. Put them in models/ locally.
+*.pt
+*.onnx
+*.engine
+*.weights
+models/*
+!models/README.md
+
+# Low-level motor control (ESP32 firmware, serial protocol, keyboard)
+Gilles/
