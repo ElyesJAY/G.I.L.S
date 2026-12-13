@@ -137,8 +137,8 @@ constexpr int32_t MIX[differential::MOTORS][differential::AXES] = {
     // tilt  pan
     // Colonne pan à -1 (au lieu de +1) : le pan tournait à l'envers sur la tourelle.
     // Inverser le signe de la colonne pan inverse le pan sans toucher au tilt.
-    {1, -1}, // moteur A : pignon conique central (arbre intérieur)
-    {0, -1}, // moteur B : fourche (colonne extérieure)
+    {1, -2}, // moteur A : pignon conique central (arbre intérieur)
+    {-1, -2}, // moteur B : fourche (colonne extérieure)
 };
 constexpr int32_t MIX_DENOMINATOR = 1;
 static_assert(MIX[0][0] * MIX[1][1] - MIX[0][1] * MIX[1][0] != 0,
